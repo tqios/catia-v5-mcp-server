@@ -16,7 +16,7 @@ from mcp.server import Server
 from mcp.server.stdio import stdio_server
 from mcp.types import CallToolResult, TextContent, Tool
 
-from catia_mcp.connection import CATIAConnection
+from catia_mcp.connection import CATIAConnection, UnsavedChangesError
 from catia_mcp.results import operation_result
 from catia_mcp.tools.assembly import AssemblyTools
 from catia_mcp.tools.diagnostics import DiagnosticsTools
@@ -201,7 +201,14 @@ class CATIAMCPServer:
             return CallToolResult(content=[TextContent(type="text", text=result)])
         except Exception as error:
             logger.exception("Tool failed: %s: %s", name, error)  # noqa: TRY401 -- log preview includes the error message
-            code = "UNSUPPORTED_CAPABILITY" if isinstance(error, AttributeError) else "COM_ERROR"
+            if isinstance(error, FileExistsError):
+                code = "FILE_EXISTS"
+            elif isinstance(error, UnsavedChangesError):
+                code = "UNSAVED_CHANGES"
+            elif isinstance(error, AttributeError):
+                code = "UNSUPPORTED_CAPABILITY"
+            else:
+                code = "COM_ERROR"
             message = str(error)
             if code == "UNSUPPORTED_CAPABILITY":
                 message = (
@@ -212,7 +219,9 @@ class CATIAMCPServer:
                     "delete the %TEMP%\\gen_py folder, restart and retry once. A missing "
                     "workbench licence can also lock methods. Run catia_diagnose for details."
                 )
-            return failure(code, message, stage, False if stage == "connect" else None, name)
+            # These two are raised by a check before anything is written or closed.
+            untouched = stage == "connect" or code in {"FILE_EXISTS", "UNSAVED_CHANGES"}
+            return failure(code, message, stage, False if untouched else None, name)
 
     async def close(self) -> None:
         try:

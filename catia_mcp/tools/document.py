@@ -6,9 +6,16 @@ Create, open, save, close, and list documents (Part, Product, Drawing).
 from __future__ import annotations
 
 import json
+import os
+from contextlib import nullcontext
 from typing import Any
 
-from catia_mcp.connection import CATIAConnection
+from catia_mcp.connection import (
+    CATIAConnection,
+    UnsavedChangesError,
+    file_alerts_off,
+    prepare_output,
+)
 
 
 class DocumentTools:
@@ -86,7 +93,11 @@ class DocumentTools:
             },
             {
                 "name": "catia_save_document",
-                "description": "Save the active CATIA document. Optionally save to a new path (Save As).",
+                "description": (
+                    "Save the active CATIA document. Optionally save to a new path (Save As). "
+                    "A document that was never saved needs a file_path. Save As onto an "
+                    "existing file fails with FILE_EXISTS unless overwrite is true."
+                ),
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -94,18 +105,38 @@ class DocumentTools:
                             "type": "string",
                             "description": "Optional new file path for Save As",
                         },
+                        "overwrite": {
+                            "type": "boolean",
+                            "description": (
+                                "Replace the file at file_path if it exists (default: false)"
+                            ),
+                            "default": False,
+                        },
                     },
                 },
             },
             {
                 "name": "catia_close_document",
-                "description": "Close the active CATIA document.",
+                "description": (
+                    "Close the active CATIA document. A document with unsaved changes is "
+                    "not closed unless 'save' (save first) or 'discard_changes' (throw the "
+                    "changes away) says what to do; the call fails with UNSAVED_CHANGES "
+                    "instead of opening a blocking 'save changes?' dialog in CATIA."
+                ),
                 "inputSchema": {
                     "type": "object",
                     "properties": {
                         "save": {
                             "type": "boolean",
                             "description": "Whether to save before closing (default: false)",
+                            "default": False,
+                        },
+                        "discard_changes": {
+                            "type": "boolean",
+                            "description": (
+                                "Close without saving even if there are unsaved changes "
+                                "(default: false). The changes are lost."
+                            ),
                             "default": False,
                         },
                     },
@@ -145,9 +176,13 @@ class DocumentTools:
             case "catia_open_document":
                 return self._open_document(arguments["file_path"])
             case "catia_save_document":
-                return self._save_document(arguments.get("file_path"))
+                return self._save_document(
+                    arguments.get("file_path"), arguments.get("overwrite", False)
+                )
             case "catia_close_document":
-                return self._close_document(arguments.get("save", False))
+                return self._close_document(
+                    arguments.get("save", False), arguments.get("discard_changes", False)
+                )
             case "catia_list_documents":
                 return self._list_documents()
             case "catia_get_active_document_info":
@@ -195,22 +230,63 @@ class DocumentTools:
         doc = docs.Open(file_path)
         return f"Opened document: '{doc.Name}' from {file_path}"
 
-    def _save_document(self, file_path: str | None = None) -> str:
+    @staticmethod
+    def _has_path(doc: Any) -> bool:
+        """True once the document has been saved somewhere (it then has a folder)."""
+        try:
+            return bool(os.path.dirname(str(doc.FullName)))
+        except Exception:  # noqa: BLE001
+            return False
+
+    @staticmethod
+    def _is_modified(doc: Any) -> bool:
+        """Unsaved changes? Unknown counts as modified, the safe answer."""
+        try:
+            return not bool(doc.Saved)
+        except Exception:  # noqa: BLE001
+            return True
+
+    def _save_document(self, file_path: str | None = None, overwrite: bool = False) -> str:
         doc = self.conn.active_document
         if file_path:
-            doc.SaveAs(file_path)
+            prepare_output(file_path, overwrite)
+            # Replacing a file would open a modal dialog, so alerts are off for it.
+            with file_alerts_off(self.conn.app) if overwrite else nullcontext():
+                doc.SaveAs(file_path)
             return f"Document saved as: {file_path}"
-        else:
-            doc.Save()
-            return f"Document '{doc.Name}' saved"
+        if not self._has_path(doc):
+            raise RuntimeError(
+                f"Document '{doc.Name}' has never been saved, so there is no file to "
+                "update. Pass file_path to choose where to save it."
+            )
+        doc.Save()
+        return f"Document '{doc.Name}' saved"
 
-    def _close_document(self, save: bool = False) -> str:
+    def _close_document(self, save: bool = False, discard_changes: bool = False) -> str:
         doc = self.conn.active_document
         name = doc.Name
         if save:
+            if not self._has_path(doc):
+                raise RuntimeError(
+                    f"Document '{name}' has never been saved, so it cannot be saved in place "
+                    "before closing. Use catia_save_document with a file_path first."
+                )
             doc.Save()
+            doc.Close()
+            return f"Document '{name}' closed (saved)"
+        if self._is_modified(doc):
+            if not discard_changes:
+                raise UnsavedChangesError(
+                    f"Document '{name}' has unsaved changes. Nothing was closed. Pass "
+                    "save=true to save them first, or discard_changes=true to close "
+                    "without saving (the changes are lost)."
+                )
+            # Closing a modified document asks 'save changes?': alerts off so it does not block.
+            with file_alerts_off(self.conn.app):
+                doc.Close()
+            return f"Document '{name}' closed (unsaved changes discarded)"
         doc.Close()
-        return f"Document '{name}' closed" + (" (saved)" if save else "")
+        return f"Document '{name}' closed"
 
     def _list_documents(self) -> str:
         self.conn.ensure_connected()

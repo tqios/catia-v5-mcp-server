@@ -139,6 +139,17 @@ def close_to(actual: float, expected: float, label: str, rel: float = REL_TOL) -
     return f"{label}: {actual:.2f} mm3 (expected {expected:.2f})"
 
 
+def refused(run: "Runner", code: str, tool: str, **arguments: Any) -> str:
+    """The call must fail with this error code (and not hang on a CATIA dialog)."""
+    try:
+        run.call(tool, **arguments)
+    except ToolError as error:
+        if f"[{code}]" not in str(error):
+            raise AssertionError(f"expected {code}, got: {error}") from error
+        return f"refused with {code}"
+    raise AssertionError(f"{tool} should have been refused with {code} but succeeded")
+
+
 def file_made(path: str) -> str:
     if not os.path.isfile(path) or os.path.getsize(path) == 0:
         raise AssertionError(f"file missing or empty: {path}")
@@ -298,18 +309,55 @@ def run_suite(run: Runner, args: argparse.Namespace) -> None:
 
     print("\n[view, export, save]")
     run.step("set_view isometric + fit_all", lambda: (run.call("catia_set_view", view="isometric"), run.call("catia_fit_all"))[1], needs=("pad 40",))
-    shot = os.path.join(out, "part_a.jpg")
+    shot = os.path.join(out, f"Smoke_{tag}_A.jpg")
     run.step("screenshot", lambda: (run.call("catia_screenshot", file_path=shot), file_made(shot))[1], needs=("pad 40",))
-    step_file = os.path.join(out, "part_a.stp")
+    step_file = os.path.join(out, f"Smoke_{tag}_A.stp")
     run.step("export STEP", lambda: (run.call("catia_export", file_path=step_file), file_made(step_file))[1], needs=("pad 40",))
-    stl_file = os.path.join(out, "part_a.stl")
+    stl_file = os.path.join(out, f"Smoke_{tag}_A.stl")
     run.step("export STL", lambda: (run.call("catia_export", file_path=stl_file), file_made(stl_file))[1], needs=("pad 40",))
     run.step("save_document", lambda: (run.call("catia_save_document", file_path=part_a), file_made(part_a))[1], needs=("pad 40",))
+
+    # Writing onto an existing file used to open CATIA's modal "overwrite?" dialog
+    # and freeze the server until someone clicked. It must now fail fast, leave the
+    # file alone, and only replace it on request, silently.
+    print("\n[no blocking dialogs: overwrite]")
+
+    def untouched_after_refusal(path: str, tool: str, **arguments: Any) -> str:
+        before = (os.path.getmtime(path), os.path.getsize(path))
+        message = refused(run, "FILE_EXISTS", tool, **arguments)
+        if (os.path.getmtime(path), os.path.getsize(path)) != before:
+            raise AssertionError("the file changed although the call was refused")
+        return message
+
+    def replaced_on_request(path: str, tool: str, **arguments: Any) -> str:
+        before = os.path.getmtime(path)
+        time.sleep(1.1)  # file systems keep coarse timestamps
+        run.call(tool, overwrite=True, **arguments)
+        if os.path.getmtime(path) <= before:
+            raise AssertionError("overwrite=true did not replace the file")
+        return "replaced without a dialog"
+
+    run.step("export STL again: refused", lambda: untouched_after_refusal(
+        stl_file, "catia_export", file_path=stl_file), needs=("export STL",))
+    run.step("export STL overwrite=true", lambda: replaced_on_request(
+        stl_file, "catia_export", file_path=stl_file), needs=("export STL",))
+    run.step("screenshot again: refused", lambda: untouched_after_refusal(
+        shot, "catia_screenshot", file_path=shot), needs=("screenshot",))
+    run.step("screenshot overwrite=true", lambda: replaced_on_request(
+        shot, "catia_screenshot", file_path=shot), needs=("screenshot",))
+    run.step("save_document onto existing file: refused", lambda: untouched_after_refusal(
+        part_a, "catia_save_document", file_path=part_a), needs=("save_document",))
+    run.step("save_document overwrite=true", lambda: replaced_on_request(
+        part_a, "catia_save_document", file_path=part_a), needs=("save_document",))
 
     print("\n[circular pattern on a clean boss part]")
     # Isolates the pattern tool from the cut-pattern case above: one boss,
     # four copies around Z. 4 x pi*5^2*10 = 3141.59 mm3.
-    run.step("new_part (pattern)", lambda: run.call("catia_new_part"), needs=("connect",))
+    run.step("new_part (pattern)", lambda: (
+        run.call("catia_new_part"),
+        state.__setitem__("pattern_doc", run.server.connection.app.ActiveDocument.Name),
+        state["pattern_doc"],
+    )[-1], needs=("connect",))
     run.step("create_sketch (boss)", lambda: run.call("catia_create_sketch", plane="xy"), needs=("new_part (pattern)",))
     run.step("circle r5 at (30,0)", lambda: run.call("catia_sketch_circle", cx=30, cy=0, radius=5), needs=("create_sketch (boss)",))
     run.step("close_sketch (boss)", lambda: run.call("catia_close_sketch"), needs=("create_sketch (boss)",))
@@ -331,6 +379,24 @@ def run_suite(run: Runner, args: argparse.Namespace) -> None:
         return f"({cog['x']:.3f}, {cog['y']:.3f}, {cog['z']:.3f})"
 
     run.step("rotation axis check (COG = 0,0,5)", centre_of_gravity, needs=("circ_pattern x4 (boss)",))
+
+    # Closing a modified document used to open CATIA's modal "save changes?" dialog.
+    # The boss part was created by this run and never saved, so it is safe to close.
+    print("\n[no blocking dialogs: close]")
+
+    def guard_is_boss_part() -> str:
+        active = run.server.connection.app.ActiveDocument.Name
+        if active != state["pattern_doc"]:
+            raise AssertionError(f"active document is {active}, not the boss part {state['pattern_doc']}")
+        return active
+
+    run.step("active document is the boss part", guard_is_boss_part, needs=("new_part (pattern)",))
+    run.step("close modified part: refused (UNSAVED_CHANGES)",
+             lambda: refused(run, "UNSAVED_CHANGES", "catia_close_document"),
+             needs=("active document is the boss part",))
+    run.step("close with discard_changes=true",
+             lambda: run.call("catia_close_document", discard_changes=True),
+             needs=("close modified part: refused (UNSAVED_CHANGES)",))
 
     print("\n[assembly]")
     run.step("new_product", lambda: run.call("catia_new_product"), needs=("save_document",))

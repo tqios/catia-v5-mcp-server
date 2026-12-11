@@ -10,7 +10,9 @@ import json
 import os
 from typing import Any
 
-from catia_mcp.connection import CATIAConnection
+from contextlib import nullcontext
+
+from catia_mcp.connection import CATIAConnection, file_alerts_off, prepare_output
 
 # CATIA export format identifiers
 FORMAT_MAP = {
@@ -52,6 +54,15 @@ class ExportTools:
                                 "Example: 'C:/export/my_part.stp'"
                             ),
                         },
+                        "overwrite": {
+                            "type": "boolean",
+                            "description": (
+                                "Replace the file if it already exists (default: false, "
+                                "which fails with FILE_EXISTS instead of opening a "
+                                "blocking confirmation dialog in CATIA)"
+                            ),
+                            "default": False,
+                        },
                         "format": {
                             "type": "string",
                             "description": (
@@ -87,6 +98,15 @@ class ExportTools:
                             "type": "integer",
                             "description": "Image height in pixels (default: 1080)",
                             "default": 1080,
+                        },
+                        "overwrite": {
+                            "type": "boolean",
+                            "description": (
+                                "Replace the file if it already exists (default: false, "
+                                "which fails with FILE_EXISTS instead of opening a "
+                                "blocking confirmation dialog in CATIA)"
+                            ),
+                            "default": False,
                         },
                     },
                     "required": ["file_path"],
@@ -126,12 +146,15 @@ class ExportTools:
     def execute(self, tool_name: str, arguments: dict[str, Any]) -> str:
         match tool_name:
             case "catia_export":
-                return self._export(arguments["file_path"], arguments.get("format"))
+                return self._export(
+                    arguments["file_path"], arguments.get("format"), arguments.get("overwrite", False)
+                )
             case "catia_screenshot":
                 return self._screenshot(
                     arguments["file_path"],
                     arguments.get("width", 1920),
                     arguments.get("height", 1080),
+                    arguments.get("overwrite", False),
                 )
             case "catia_set_view":
                 return self._set_view(arguments["view"])
@@ -140,7 +163,7 @@ class ExportTools:
             case _:
                 raise ValueError(f"Unknown export tool: {tool_name}")
 
-    def _export(self, file_path: str, fmt: str | None = None) -> str:
+    def _export(self, file_path: str, fmt: str | None = None, overwrite: bool = False) -> str:
         self.conn.ensure_connected()
         doc = self.conn.active_document
 
@@ -156,13 +179,12 @@ class ExportTools:
                 f"Unsupported export format: '{fmt}'. Supported: {supported}"
             )
 
-        # Ensure output directory exists
-        output_dir = os.path.dirname(file_path)
-        if output_dir and not os.path.exists(output_dir):
-            os.makedirs(output_dir, exist_ok=True)
+        prepare_output(file_path, overwrite)
 
-        # CATIA V5 export via SaveAs with format specification
-        doc.ExportData(file_path, FORMAT_MAP[fmt_key])
+        # CATIA V5 export via SaveAs with format specification. Replacing an
+        # existing file would open a modal dialog, so alerts are off for it.
+        with file_alerts_off(self.conn.app) if overwrite else nullcontext():
+            doc.ExportData(file_path, FORMAT_MAP[fmt_key])
 
         size_info = ""
         if os.path.exists(file_path):
@@ -176,13 +198,10 @@ class ExportTools:
 
         return f"Exported to {file_path}{size_info} (format: {fmt_key.upper()})"
 
-    def _screenshot(self, file_path: str, width: int = 1920, height: int = 1080) -> str:
+    def _screenshot(
+        self, file_path: str, width: int = 1920, height: int = 1080, overwrite: bool = False
+    ) -> str:
         self.conn.ensure_connected()
-
-        # Ensure output directory exists
-        output_dir = os.path.dirname(file_path)
-        if output_dir and not os.path.exists(output_dir):
-            os.makedirs(output_dir, exist_ok=True)
 
         # CatCaptureFormat: 2 = TIFF, 4 = BMP, 5 = JPEG (no PNG in CATIA V5)
         capture_formats = {".jpg": 5, ".jpeg": 5, ".bmp": 4, ".tif": 2, ".tiff": 2}
@@ -192,8 +211,10 @@ class ExportTools:
             file_path = os.path.splitext(file_path)[0] + ".jpg"
             capture_format = 5
 
+        prepare_output(file_path, overwrite)  # after the extension fix-up: that is the real target
         viewer = self.conn.active_window.ActiveViewer
-        viewer.CaptureToFile(capture_format, file_path)
+        with file_alerts_off(self.conn.app) if overwrite else nullcontext():
+            viewer.CaptureToFile(capture_format, file_path)
 
         return f"Screenshot saved to {file_path} ({width}x{height})"
 

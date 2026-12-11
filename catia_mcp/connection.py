@@ -6,7 +6,10 @@ Supports connecting to a running instance or launching a new one.
 
 from __future__ import annotations
 
+import contextlib
 import logging
+import os
+from collections.abc import Iterator
 from typing import Any
 
 logger = logging.getLogger("catia_mcp")
@@ -77,6 +80,46 @@ def resolve_in_work_body(part: Any) -> Any | None:
     except Exception:
         pass
     return None
+
+
+class UnsavedChangesError(RuntimeError):
+    """A document has unsaved changes and the caller did not say what to do with them."""
+
+
+@contextlib.contextmanager
+def file_alerts_off(app: Any) -> Iterator[None]:
+    """Suppress CATIA's file dialogs (overwrite? save changes?) for one block.
+
+    Those dialogs are modal: the single CATIA worker thread blocks on them until
+    somebody clicks, so every other queued call waits too. The previous setting
+    is always restored, also when the block raises.
+    """
+    previous = None
+    try:
+        previous = app.DisplayFileAlerts
+        app.DisplayFileAlerts = False
+    except Exception:  # noqa: BLE001 -- nothing to restore if it cannot be read
+        previous = None
+    try:
+        yield
+    finally:
+        if previous is not None:
+            try:
+                app.DisplayFileAlerts = previous
+            except Exception:  # noqa: BLE001
+                pass
+
+
+def prepare_output(file_path: str, overwrite: bool) -> None:
+    """Refuse to replace an existing file unless asked to; create the folder."""
+    if os.path.exists(file_path) and not overwrite:
+        raise FileExistsError(
+            f"'{file_path}' already exists. Nothing was written. Pass overwrite=true to "
+            "replace it, or choose another file name."
+        )
+    output_dir = os.path.dirname(file_path)
+    if output_dir and not os.path.exists(output_dir):
+        os.makedirs(output_dir, exist_ok=True)
 
 
 class CATIAConnection:
