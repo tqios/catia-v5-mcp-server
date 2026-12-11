@@ -164,3 +164,19 @@ def test_constraint_on_the_absolute_axis_says_which_index_to_use():
 
     with pytest.raises(ValueError, match="AbsoluteAxis.*catia_sketch_get_geometry"):
         tools.execute("catia_sketch_constraint", {"type": "horizontal", "geometry_index_1": 1})
+
+
+# ------------------------------------------------------------------ measured distance units
+def test_measure_distance_is_already_in_millimetres():
+    """B34: two faces 60 mm apart read 60.0 from GetMinimumDistance (it is not MKS)."""
+    from catia_mcp.tools.measurement import MeasurementTools
+
+    measurable = SimpleNamespace(GetMinimumDistance=lambda ref: 60.0)
+    spa = SimpleNamespace(GetMeasurable=lambda ref: measurable)
+    tools = MeasurementTools(FakeConnection(part=SimpleNamespace()))
+    tools._spa_workbench = lambda: spa  # type: ignore[method-assign]
+    tools._resolve_reference = lambda part, name: name  # type: ignore[method-assign]
+
+    message = tools.execute("catia_measure_distance", {"element1": "Face.3", "element2": "Face.5"})
+
+    assert message.endswith("60.0000 mm"), message

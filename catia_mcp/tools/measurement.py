@@ -295,10 +295,11 @@ class MeasurementTools:
         ref1 = self._resolve_reference(part, elem1_name)
         ref2 = self._resolve_reference(part, elem2_name)
 
-        # Area/Volume are MKS (field-confirmed); the minimum distance is
-        # assumed MKS too and converted to mm. Not yet field-verified.
+        # Area/Volume are MKS, but GetMinimumDistance is already in the document's
+        # length unit: on V5-6R2024 (B34 SP4) two faces 60 mm apart read 60.0, so the
+        # old "assume MKS and multiply by 1000" reported 60000 mm.
         measurable = _bound_measurable(spa.GetMeasurable(ref1))
-        distance = measurable.GetMinimumDistance(ref2) * _M_TO_MM
+        distance = measurable.GetMinimumDistance(ref2)
 
         return f"Minimum distance between '{elem1_name}' and '{elem2_name}': {distance:.4f} mm"
 
