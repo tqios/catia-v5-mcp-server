@@ -7,8 +7,10 @@ All dimensions are in millimeters. CATIA COM API uses millimeters natively.
 from __future__ import annotations
 
 import json
+import re
 from typing import Any
 
+from catia_mcp import topology
 from catia_mcp.connection import CATIAConnection
 
 # Plane name mapping
@@ -33,18 +35,38 @@ class SketcherTools:
             {
                 "name": "catia_create_sketch",
                 "description": (
-                    "Create a new 2D sketch on a reference plane (xy, yz, or zx). "
-                    "The sketch is opened for editing. You must close it with catia_close_sketch "
-                    "before creating 3D features."
+                    "Create a new 2D sketch and open it for editing. The support is one of: an "
+                    "origin plane ('plane': xy, yz or zx, default xy), that plane shifted by "
+                    "'offset' mm along its normal, a planar face of the solid ('face': 'Face.N' "
+                    "from catia_list_faces; pick it by geometry, e.g. the top face is normal "
+                    "'+z', sort_by '-z', limit 1), or an existing planar element ('plane_name', "
+                    "e.g. a plane made with catia_gsd_plane_offset). Give only one. The answer "
+                    "states the sketch axes in 3D (origin, H, V): all sketch coordinates are in "
+                    "that 2D system. A sketch on a face of a solid points along the face's outward "
+                    "normal, so a pad grows away from the solid and a hole or pocket goes into it. "
+                    "An offset adds a plane to the geometrical set 'CATIA_MCP_Sketch_Planes'. "
+                    "You must close the sketch with catia_close_sketch before creating 3D features."
                 ),
                 "inputSchema": {
                     "type": "object",
                     "properties": {
                         "plane": {
                             "type": "string",
-                            "description": "Reference plane: 'xy' (front), 'yz' (right), 'zx' (top)",
+                            "description": "Origin plane: 'xy' (front), 'yz' (right), 'zx' (top). With 'offset' it is the plane being shifted.",
                             "enum": ["xy", "yz", "zx"],
                             "default": "xy",
+                        },
+                        "offset": {
+                            "type": "number",
+                            "description": "Distance in mm to shift 'plane' along its normal (negative = the other way)",
+                        },
+                        "face": {
+                            "type": "string",
+                            "description": "Planar face to sketch on, 'Face.N' from catia_list_faces",
+                        },
+                        "plane_name": {
+                            "type": "string",
+                            "description": "Name of an existing planar element to sketch on, e.g. 'Plane.1'",
                         },
                     },
                 },
@@ -241,7 +263,7 @@ class SketcherTools:
     def execute(self, tool_name: str, arguments: dict[str, Any]) -> str:
         match tool_name:
             case "catia_create_sketch":
-                return self._create_sketch(arguments.get("plane", "xy"))
+                return self._create_sketch(arguments)
             case "catia_close_sketch":
                 return self._close_sketch()
             case "catia_sketch_line":
@@ -288,20 +310,92 @@ class SketcherTools:
                 "No active sketch. Use catia_create_sketch first to open a sketch."
             )
 
-    def _create_sketch(self, plane: str = "xy") -> str:
+    _PLANE_GEOSET = "CATIA_MCP_Sketch_Planes"
+
+    def _offset_plane_reference(self, part: Any, body: Any, plane_key: str, offset: float) -> tuple[Any, str]:
+        """A plane parallel to an origin plane, as a GSD plane kept in one dedicated geometrical
+        set and reused when the same offset is asked for again."""
+        hybrid_bodies = part.HybridBodies
+        geoset = None
+        for index in range(1, hybrid_bodies.Count + 1):
+            if str(hybrid_bodies.Item(index).Name) == self._PLANE_GEOSET:
+                geoset = hybrid_bodies.Item(index)
+                break
+        if geoset is None:
+            geoset = hybrid_bodies.Add()
+            geoset.Name = self._PLANE_GEOSET
+        name = f"SketchPlane.{plane_key}{float(offset):+g}"
+        plane = None
+        shapes = geoset.HybridShapes
+        for index in range(1, shapes.Count + 1):
+            if str(shapes.Item(index).Name) == name:
+                plane = shapes.Item(index)
+                break
+        if plane is None:
+            base = part.CreateReferenceFromObject(getattr(part.OriginElements, PLANE_MAP[plane_key]))
+            plane = part.HybridShapeFactory.AddNewPlaneOffset(base, float(offset), False)
+            geoset.AppendHybridShape(plane)
+            part.Update()
+            try:
+                plane.Name = name
+            except Exception:  # noqa: BLE001 -- the generated name is fine too
+                pass
+            part.InWorkObject = body  # adding GSD geometry moves the in-work object
+        return part.CreateReferenceFromObject(plane), name
+
+    def _named_plane_reference(self, part: Any, name: str) -> Any:
+        selection = self.conn.hso
+        try:
+            selection.Clear()
+            selection.Search(f"Name={name},all")
+            if selection.Count == 0:
+                raise RuntimeError(
+                    f"No element named '{name}' to sketch on. Give the name of a planar element "
+                    "(for example a plane made with catia_gsd_plane_offset), as shown in the tree."
+                )
+            return part.CreateReferenceFromObject(selection.Item(1).Value)
+        finally:
+            try:
+                selection.Clear()
+            except Exception:  # noqa: BLE001
+                pass
+
+    def _create_sketch(self, args: dict[str, Any]) -> str:
         self.conn.ensure_connected()
         part = self.conn.get_active_part()
         body = self.conn.get_active_part_body()
 
-        # Get the reference plane
-        origin = part.OriginElements
-        plane_key = plane.lower()
-        if plane_key not in PLANE_MAP:
-            raise ValueError(f"Unknown plane '{plane}'. Use 'xy', 'yz', or 'zx'.")
+        plane = args.get("plane")
+        offset = args.get("offset")
+        face = args.get("face")
+        plane_name = args.get("plane_name")
+        if face and plane_name:
+            raise ValueError("Give only one sketch support: 'face' or 'plane_name'.")
+        if (face or plane_name) and (plane or offset is not None):
+            raise ValueError(
+                "'face' and 'plane_name' are complete supports; do not combine them with "
+                "'plane' or 'offset'."
+            )
 
-        plane_attr = PLANE_MAP[plane_key]
-        ref_plane = getattr(origin, plane_attr)
-        ref = part.CreateReferenceFromObject(ref_plane)
+        if face:
+            match = re.fullmatch(r"Face\.(\d+)", face.strip())
+            if not match:
+                raise ValueError(f"'face' must look like 'Face.3' (from catia_list_faces), got '{face}'.")
+            _, refs = topology.enumerate_refs(self.conn.hso, body, "Face", [int(match.group(1))])
+            ref, support = refs[0], f"face {face.strip()}"
+        elif plane_name:
+            ref, support = self._named_plane_reference(part, plane_name), f"plane '{plane_name}'"
+        else:
+            plane_key = (plane or "xy").lower()
+            if plane_key not in PLANE_MAP:
+                raise ValueError(f"Unknown plane '{plane}'. Use 'xy', 'yz', or 'zx'.")
+            if offset is not None and abs(float(offset)) > 1e-9:
+                ref, name = self._offset_plane_reference(part, body, plane_key, float(offset))
+                support = f"{plane_key.upper()} plane offset {float(offset):+g} mm ('{name}')"
+            else:
+                ref = part.CreateReferenceFromObject(getattr(part.OriginElements, PLANE_MAP[plane_key]))
+                plane_names = {"xy": "XY (front)", "yz": "YZ (right)", "zx": "ZX (top)", "xz": "ZX (top)"}
+                support = f"{plane_names.get(plane_key, plane_key)} plane"
 
         # Create the sketch on the plane
         sketches = body.Sketches
@@ -330,8 +424,20 @@ class SketcherTools:
             self._active_sketch = sketch
         self._active_factory = factory
 
-        plane_names = {"xy": "XY (front)", "yz": "YZ (right)", "zx": "ZX (top)"}
-        return f"Sketch created on {plane_names.get(plane_key, plane)} plane. Ready for geometry."
+        return f"Sketch created on {support}. Ready for geometry.{self._axes_note(sketch)}"
+
+    def _axes_note(self, sketch: Any) -> str:
+        """Where the sketch's 2D axes lie in 3D, so coordinates can be mapped to the model."""
+        try:
+            from catia_mcp.tools.measurement import read_measurable_array
+
+            data = read_measurable_array(self.conn.app, sketch, "GetAbsoluteAxisData", 9)
+        except Exception:  # noqa: BLE001 -- the sketch works without this report
+            return ""
+        origin, h_axis, v_axis = (
+            [round(value + 0.0, 3) for value in data[start:start + 3]] for start in (0, 3, 6)
+        )
+        return f" Sketch axes in 3D: origin {origin}, H {h_axis}, V {v_axis} (mm)."
 
     def _close_sketch(self) -> str:
         if self._active_sketch is None:
