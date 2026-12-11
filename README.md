@@ -54,17 +54,17 @@ This MCP server exposes **111 tools** that let an AI agent:
   binding and SPA measurement rejects 2D sketch elements.
 - **V5-6 2020**: full tool surface in active use by contributors.
 - **V5-6R2024 (B34 SP4)**: the [live smoke test](#live-smoke-test) passes every
-  step (279 with `--with-drawing`) except one known issue. Running it on this
+  step (290 with `--with-drawing`), with no known issues. Running it on this
   release found problems that are fixed here: circular patterns (the axis minted
   in a donor document is rejected on B34, so the axis is now built inside the
   part), holes that drilled out of the material and still reported success,
   chamfers that read the angle as a second length (mode 0 is "two lengths"),
   component positions that always read zero (ByRef array, so `catia_move_component`
   wrote back a zero matrix), and file dialogs that froze the server ("overwrite?",
-  "save changes?", "already open, reopen?"). Known issue, not understood yet:
-  `catia_draft` is rejected by CATIA (`AddNewDraft`) for every face and every
-  neutral-element, mode and parting variant tried. Two more fixes from the same
-  runs: `catia_list_faces` / `catia_list_edges` listed only the last feature's
+  "save changes?", "already open, reopen?"), and `catia_draft`, which CATIA
+  rejected for every face because the neutral element was an origin plane (it must
+  be a face of the solid, now the `neutral_face` argument). Two more fixes from the
+  same runs: `catia_list_faces` / `catia_list_edges` listed only the last feature's
   topology (now the whole body, with geometry and queries, see
   [Choosing faces and edges](#choosing-faces-and-edges)), and
   `catia_measure_distance` reported millimetres multiplied by 1000.
@@ -392,7 +392,7 @@ CATIA V5 Application
 | `catia_user_pattern` | User pattern: copies placed on the points of a sketch |
 | `catia_mirror` | Mirror about a plane |
 | `catia_shell` | Shell (hollow out) |
-| `catia_draft` | Draft angle |
+| `catia_draft` | Draft angle on a face, pivoting on a `neutral_face` (an origin plane is rejected by CATIA); `pulling_direction` as `'+z'`, `[x,y,z]` or, by default, from the neutral face into the solid |
 | `catia_thickness` | Thickness offset |
 | `catia_split_solid` | Split the active solid body with a plane or surface |
 | `catia_list_features` | List features in body |
