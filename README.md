@@ -55,7 +55,7 @@ This MCP server exposes **113 tools** that let an AI agent:
   binding and SPA measurement rejects 2D sketch elements.
 - **V5-6 2020**: full tool surface in active use by contributors.
 - **V5-6R2024 (B34 SP4)**: the [live smoke test](#live-smoke-test) passes every
-  step (323 with `--with-drawing`), with no known issues. Running it on this
+  step (330 with `--with-drawing`), with no known issues. Running it on this
   release found problems that are fixed here: circular patterns (the axis minted
   in a donor document is rejected on B34, so the axis is now built inside the
   part), holes that drilled out of the material and still reported success,
@@ -400,7 +400,7 @@ CATIA V5 Application
 | `catia_split_solid` | Split the active solid body with a plane or surface |
 | `catia_list_features` | List features in body |
 | `catia_delete_feature` | Delete a feature by name |
-| `catia_list_edges` | List the edges of the whole body as indexed Edge.N names with type, length, points and direction/center; filter and sort by geometry |
+| `catia_list_edges` | List the edges of a body as indexed Edge.N names with type (line, circle, arc, curve), length, points and direction/center; filter and sort by geometry |
 | `catia_list_faces` | List the faces of the whole body as indexed Face.N names with type, area, center and outward normal; filter and sort by geometry |
 | `catia_create_body` | Create a new Part Design Body and make it active |
 | `catia_set_active_body` | Set the active InWorkObject to an existing Body |
@@ -435,6 +435,22 @@ heuristic for concave ones). Edges report `type` (`line`, `circle`, `curve`),
 `axis` (circles). Sketch wires inside the body are not counted as edges.
 `describe=false` lists names only, which is faster on large parts. Units and
 behaviour were measured on V5-6R2024 (B34 SP4).
+
+### Large and multi-body parts
+
+Checked by opening a real body-panel flange part read-only (V5-6R2024 B34 SP4: 3 bodies, 5
+geometrical sets, 4403 parameters, a solid of 69 faces and 189 edges). What that showed, and what
+the tools do about it:
+
+- The active body may be empty while the solids sit in other bodies. Topology and measurement tools
+  then say so and list the bodies that have features; pass `body_name` to use one
+  (`catia_list_faces`, `catia_list_edges`, `catia_get_inertia`, `catia_get_bounding_box`).
+- `catia_get_parameters` answers in windows. The whole list was a 934 KB answer.
+- The bounding box treats arcs as arcs. Counting 31 short arcs of large radius as full circles had
+  made the box 107 m wide; the true size is 152 x 77 x 189 mm.
+- Cost of one look at that part: open 3.6 s; 200 parameters 6 s; face names 0.7 s but their geometry
+  12 s for 69 faces (`describe=false` skips it); bounding box 21 s. Face and edge geometry is read cell
+  by cell, so narrow a large body with `describe=false` first.
 
 ### Profile Tools (1)
 | Tool | Description |
@@ -512,9 +528,9 @@ set `CATIA_MCP_Sketch_Planes`, reused when the same offset is asked for again.
 | Tool | Description |
 |------|-------------|
 | `catia_measure_distance` | Measure distance between elements |
-| `catia_get_inertia` | Volume, area, mass, center of gravity |
-| `catia_get_bounding_box` | Bounding box of the whole body from its vertices plus the exact extent of its circular edges (round bosses, holes, cylinders); free-form faces may still extend past it |
-| `catia_get_parameters` | List all parameters |
+| `catia_get_inertia` | Volume, area, mass, center of gravity of a body (`body_name`, default the active one) |
+| `catia_get_bounding_box` | Bounding box of a body (`body_name`) from its vertices plus the exact extent of its circles and arcs (round bosses, holes, cylinders); free-form faces and curves may still extend past it |
+| `catia_get_parameters` | List parameters, 200 at a time (`limit`, `offset`, `filter`); more than that comes back as `{total, shown, next_offset, parameters}` |
 | `catia_set_parameter` | Modify a parameter value |
 | `catia_update_part` | Force rebuild |
 
