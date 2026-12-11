@@ -365,7 +365,13 @@ def make_box_tools(monkeypatch, *, vertices, edges):
         return len(edges), [f"e{i}" for i in range(len(edges))][:limit]
 
     monkeypatch.setattr(topology, "enumerate_refs", fake_enumerate)
-    monkeypatch.setattr(topology, "describe_edge", lambda app, spa, ref: edges[int(ref[1:])])
+    def extent_points(app, spa, ref):
+        edge = edges[int(ref[1:])]
+        if edge["type"] == "circle":
+            return list(topology.circle_extent(edge["center"], edge["radius_mm"], edge["axis"]))
+        return []  # a line: its ends are vertices
+
+    monkeypatch.setattr(topology, "edge_extent_points", extent_points)
     body = SimpleNamespace(Shapes=SimpleNamespace(Count=1))
     conn = FakeConnection(SimpleNamespace(), body, None)
     tools = MeasurementTools(conn)
@@ -383,7 +389,7 @@ def test_a_round_boss_raises_the_bounding_box(monkeypatch):
 
     assert result["max"]["z"] == 35.0 and result["dimensions"]["length_z"] == 35.0
     assert result["dimensions"]["length_x"] == 60.0  # the boss is inside the box footprint
-    assert "1 circular edge" in result["method"]
+    assert "1 curved edge" in result["method"]
 
 
 def test_a_cylinder_has_no_vertices_but_still_gets_a_box(monkeypatch):
@@ -403,3 +409,77 @@ def test_nothing_to_measure_is_reported(monkeypatch):
     tools = make_box_tools(monkeypatch, vertices=[], edges=[])
     with pytest.raises(RuntimeError, match="UNSUPPORTED_CAPABILITY"):
         tools.execute("catia_get_bounding_box", {})
+
+
+# ------------------------------------------------------------------ arcs are not full circles
+def test_a_quarter_arc_only_reaches_where_it_goes():
+    # centre (0,0,0), radius 10, from (10,0,0) through (7.07,7.07,0) to (0,10,0): the +x/+y quarter
+    low, high = topology.arc_extent([0, 0, 0], 10.0, [0, 0, 1], [10, 0, 0], [7.0711, 7.0711, 0], [0, 10, 0])
+
+    assert low == pytest.approx([0, 0, 0], abs=1e-6) and high == pytest.approx([10, 10, 0], abs=1e-6)
+
+
+def test_the_arc_goes_the_way_the_middle_point_says():
+    # same end points, but the middle point is on the far side: the three-quarter arc the other way round
+    low, high = topology.arc_extent([0, 0, 0], 10.0, [0, 0, 1], [10, 0, 0], [-7.0711, -7.0711, 0], [0, 10, 0])
+
+    assert low == pytest.approx([-10, -10, 0], abs=1e-6) and high == pytest.approx([10, 10, 0], abs=1e-6)
+
+
+def test_an_arc_past_a_quadrant_point_includes_that_extreme():
+    # 90 to 270 degrees, counter-clockwise, passing through (-10, 0): reaches x = -10 but never x > 0
+    low, high = topology.arc_extent([0, 0, 0], 10.0, [0, 0, 1], [0, 10, 0], [-10, 0, 0], [0, -10, 0])
+
+    assert low == pytest.approx([-10, -10, 0], abs=1e-6) and high[0] == pytest.approx(0, abs=1e-6)
+
+
+def test_the_arc_direction_does_not_depend_on_the_sign_of_the_axis():
+    forward = topology.arc_extent([0, 0, 0], 10.0, [0, 0, 1], [10, 0, 0], [7.0711, 7.0711, 0], [0, 10, 0])
+    backward = topology.arc_extent([0, 0, 0], 10.0, [0, 0, -1], [10, 0, 0], [7.0711, 7.0711, 0], [0, 10, 0])
+    assert forward[0] == pytest.approx(backward[0]) and forward[1] == pytest.approx(backward[1])
+
+
+def test_a_short_arc_of_a_huge_radius_stays_small():
+    """The flange body measured 107 m wide: 31 arcs counted as full circles, the worst of radius 56.6 m
+    and length 8 mm. The arc itself is a few millimetres."""
+    radius = 56641.792
+    half = 4.0 / radius  # an 8 mm arc
+    import math as m
+
+    start = [radius * m.cos(-half), radius * m.sin(-half), 0.0]
+    mid = [radius, 0.0, 0.0]
+    end = [radius * m.cos(half), radius * m.sin(half), 0.0]
+
+    low, high = topology.arc_extent([0, 0, 0], radius, [0, 0, 1], start, mid, end)
+
+    assert high[0] - low[0] < 0.01 and high[1] - low[1] == pytest.approx(8.0, abs=0.01)
+
+
+def test_a_closed_circle_is_still_the_whole_circle():
+    low, high = topology.arc_extent([5, 5, 0], 3.0, [0, 0, 1], [8, 5, 0], [5, 8, 0], [8, 5, 0])
+    assert low == [2, 2, 0] and high == [8, 8, 0]
+
+
+def test_an_open_arc_is_an_arc_and_a_closed_one_a_circle(monkeypatch):
+    patch_measurement(monkeypatch, {
+        "GetPointsOnCurve": [10, 0, 0, 7.07, 7.07, 0, 0, 10, 0], "GetCenter": [0, 0, 0], "GetDirection": [0, 0, 1]})
+    assert topology.describe_edge(None, fake_spa(Length=15.7, Radius=10.0), "ref")["type"] == "arc"
+    patch_measurement(monkeypatch, {
+        "GetPointsOnCurve": [10, 0, 0, -10, 0, 0, 10, 0, 0], "GetCenter": [0, 0, 0], "GetDirection": [0, 0, 1]})
+    assert topology.describe_edge(None, fake_spa(Length=62.8, Radius=10.0), "ref")["type"] == "circle"
+
+
+def test_edge_extent_points_skip_lines_and_bound_arcs_and_keep_free_curves(monkeypatch):
+    # a straight edge: the length equals the chord, nothing to add (and nothing else is read)
+    patch_measurement(monkeypatch, {"GetPointsOnCurve": [0, 0, 0, 5, 0, 0, 10, 0, 0]})
+    assert topology.edge_extent_points(None, fake_spa(Length=10.0), "ref") == []
+
+    # a quarter arc of radius 10
+    patch_measurement(monkeypatch, {
+        "GetPointsOnCurve": [10, 0, 0, 7.0711, 7.0711, 0, 0, 10, 0], "GetCenter": [0, 0, 0], "GetDirection": [0, 0, 1]})
+    low, high = topology.edge_extent_points(None, fake_spa(Length=15.708, Radius=10.0), "ref")
+    assert high == pytest.approx([10, 10, 0], abs=1e-6) and low == pytest.approx([0, 0, 0], abs=1e-6)
+
+    # a free-form curve: no centre, so its three points
+    patch_measurement(monkeypatch, {"GetPointsOnCurve": [0, 0, 0, 5, 4, 0, 10, 0, 0]})
+    assert topology.edge_extent_points(None, fake_spa(Length=12.9), "ref") == [[0, 0, 0], [5, 4, 0], [10, 0, 0]]

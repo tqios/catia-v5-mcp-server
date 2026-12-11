@@ -228,7 +228,8 @@ def describe_edge(app: Any, spa: Any, ref: Any) -> dict[str, Any]:
     except Exception:  # noqa: BLE001
         direction = None
     if center is not None and radius is not None:
-        info["type"] = "circle"
+        closed = points is None or math.dist(points[0], points[2]) <= 1e-6 * max(radius, 1.0)
+        info["type"] = "circle" if closed else "arc"  # an arc is part of a circle: start != end
         info["center"] = _round(center, 3)
         info["radius_mm"] = round(radius, 3)
         if direction is not None:
@@ -250,6 +251,89 @@ def circle_extent(center: list[float], radius: float, axis: list[float]) -> tupl
     unit = _norm(axis)
     half = [radius * math.sqrt(max(0.0, 1.0 - n * n)) for n in unit]
     return [c - h for c, h in zip(center, half)], [c + h for c, h in zip(center, half)]
+
+
+def _sub(a: list[float], b: list[float]) -> list[float]:
+    return [x - y for x, y in zip(a, b)]
+
+
+def arc_extent(
+    center: list[float], radius: float, axis: list[float],
+    start: list[float], mid: list[float], end: list[float],
+) -> tuple[list[float], list[float]]:
+    """Axis-aligned extent of a circular ARC given by its start, middle and end points.
+
+    A closed circle is the special case start == end (the whole circle). The middle point
+    decides which way round the arc goes, which the three points alone leave open. Treating a
+    short arc of a huge radius as a full circle, as an earlier version did, put the box of a
+    100 mm flange at 107 m: one arc of radius 56 m and length 8 mm was enough.
+    """
+    n = _norm(axis)
+    closed = math.dist(start, end) <= 1e-6 * max(radius, 1.0)
+    if closed:
+        return circle_extent(center, radius, axis)
+    u = _norm(_sub(start, center))
+    v = _cross(n, u)
+
+    def angle(point: list[float]) -> float:
+        d = _sub(point, center)
+        return math.atan2(_dot(d, v), _dot(d, u)) % (2 * math.pi)
+
+    a_mid, a_end = angle(mid), angle(end)
+    span = a_end if a_mid < a_end else a_end - 2 * math.pi  # counter-clockwise or clockwise
+    low, high = min(0.0, span), max(0.0, span)
+
+    def point_at(phi: float) -> list[float]:
+        return [c + radius * (ui * math.cos(phi) + vi * math.sin(phi)) for c, ui, vi in zip(center, u, v)]
+
+    candidates = [0.0, span]
+    for ui, vi in zip(u, v):  # where each coordinate is largest and smallest along the circle
+        peak = math.atan2(vi, ui)
+        for phi in (peak, peak + math.pi):
+            for turn in (-2 * math.pi, 0.0, 2 * math.pi):
+                if low - 1e-12 <= phi + turn <= high + 1e-12:
+                    candidates.append(phi + turn)
+    points = [point_at(phi) for phi in candidates]
+    return (
+        [min(p[i] for p in points) for i in range(3)],
+        [max(p[i] for p in points) for i in range(3)],
+    )
+
+
+def edge_extent_points(app: Any, spa: Any, ref: Any) -> list[list[float]]:
+    """Points to add to a bounding box for one edge, beyond the vertices.
+
+    Straight edges add nothing (their ends are vertices, and a length that equals the chord
+    identifies them with one cheap read). Circles and arcs add their exact extent; other curves
+    their start, middle and end points.
+    """
+    from catia_mcp.tools.measurement import _bound_measurable, read_measurable_array
+
+    measurable = spa.GetMeasurable(ref)
+    bound = _bound_measurable(measurable)
+    try:
+        raw = read_measurable_array(app, measurable, "GetPointsOnCurve", 9)
+    except Exception:  # noqa: BLE001
+        return []
+    if not any(abs(value) > 0 for value in raw):
+        return []
+    start, mid, end = raw[0:3], raw[3:6], raw[6:9]
+    try:
+        length = float(bound.Length)
+    except Exception:  # noqa: BLE001
+        length = None
+    if length and abs(math.dist(start, end) - length) <= 1e-3 * max(length, 1.0):
+        return []  # straight
+    try:
+        center = read_measurable_array(app, measurable, "GetCenter", 3)
+        radius = float(bound.Radius)
+        axis = read_measurable_array(app, measurable, "GetDirection", 3)
+        if any(axis) and radius > 0:
+            low, high = arc_extent(center, radius, axis, start, mid, end)
+            return [low, high]
+    except Exception:  # noqa: BLE001 -- not a circle or an arc
+        pass
+    return [start, mid, end]
 
 
 # ----------------------------------------------------------------------------- queries
