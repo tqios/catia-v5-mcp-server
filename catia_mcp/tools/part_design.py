@@ -1272,6 +1272,67 @@ class PartDesignTools:
             except Exception:
                 pass
 
+    _AXIS_GEOSET = "CATIA_MCP_Pattern_Axes"
+    _AXIS_PLANES = {"x": "PlaneYZ", "y": "PlaneZX", "z": "PlaneXY"}
+
+    def _in_document_axis(self, part: Any, axis: str, center: list[float]) -> tuple[Any, Any]:
+        """Rotation axis built inside ``part``: returns (center_ref, axis_ref).
+
+        An axis through the origin is the normal of an origin plane, so
+        nothing is added to the document. Any other center needs a line, which
+        goes into a dedicated geometrical set. The center reference stays
+        empty: the axis already fixes where the rotation happens (live-checked
+        on B34: the instances rotate about the requested axis and center).
+        """
+        empty = part.CreateReferenceFromName("")
+        if all(abs(float(value)) < 1e-9 for value in center):
+            plane = getattr(part.OriginElements, self._AXIS_PLANES[axis])
+            return empty, part.CreateReferenceFromObject(plane)
+
+        hsf = part.HybridShapeFactory
+        geoset = None
+        hybrid_bodies = part.HybridBodies
+        for index in range(1, hybrid_bodies.Count + 1):
+            candidate = hybrid_bodies.Item(index)
+            if str(candidate.Name) == self._AXIS_GEOSET:
+                geoset = candidate
+                break
+        if geoset is None:
+            geoset = hybrid_bodies.Add()
+            geoset.Name = self._AXIS_GEOSET
+
+        dx, dy, dz = {"x": (1, 0, 0), "y": (0, 1, 0), "z": (0, 0, 1)}[axis]
+        cx, cy, cz = (float(value) for value in center)
+        start = hsf.AddNewPointCoord(cx - 50 * dx, cy - 50 * dy, cz - 50 * dz)
+        end = hsf.AddNewPointCoord(cx + 50 * dx, cy + 50 * dy, cz + 50 * dz)
+        geoset.AppendHybridShape(start)
+        geoset.AppendHybridShape(end)
+        line = hsf.AddNewLinePtPt(
+            part.CreateReferenceFromObject(start), part.CreateReferenceFromObject(end)
+        )
+        geoset.AppendHybridShape(line)
+        part.Update()
+        return empty, part.CreateReferenceFromObject(line)
+
+    def _donor_axis(self, part: Any, axis: str, center: list[float]) -> tuple[Any, Any]:
+        """V5R20 recipe: the axis line lives in a throw-away document.
+
+        That recipe also required a part without geometrical sets (CATIA
+        rejected the pattern with 0x80020009 otherwise), so it is refused for
+        such parts instead of being tried.
+        """
+        try:
+            geosets = part.HybridBodies.Count
+        except Exception:  # noqa: BLE001
+            geosets = 0
+        if geosets:
+            raise RuntimeError(
+                "the donor-document axis cannot be used on a part that contains "
+                "geometrical sets (CATIA rejects it with 0x80020009)"
+            )
+        axis_ref, center_ref = self._mint_axis_reference(axis, center)
+        return center_ref, axis_ref
+
     def _circ_pattern(self, args: dict[str, Any]) -> str:
         self.conn.ensure_connected()
         part = self.conn.get_active_part()
@@ -1290,46 +1351,62 @@ class PartDesignTools:
         center = args.get("center") or [0.0, 0.0, 0.0]
         if len(center) != 3:
             raise ValueError("center must be [x, y, z] in mm")
-        # Field-proven precondition: AddNewCircPattern fails with 0x80020009
-        # when the patterned document itself contains GSD geometry.
-        try:
-            geosets = part.HybridBodies.Count
-        except Exception:
-            geosets = 0
-        if geosets:
-            raise RuntimeError(
-                "catia_circ_pattern cannot run on a part that contains "
-                "geometrical sets (GSD geometry): CATIA rejects the pattern "
-                "with 0x80020009 in that case. Remove the geometrical sets "
-                "or pattern a GSD-free part."
-            )
         self._get_last_shape(args.get("feature_name"))  # validate early
 
-        axis_ref, center_ref = self._mint_axis_reference(axis, center)
-        # Re-resolve after the donor round trip: the active document changed
-        # and came back.
-        part = self.conn.get_active_part()
-        body = self.conn.get_active_part_body()
-        sf = part.ShapeFactory
-        feature = self._get_last_shape(args.get("feature_name"))
+        # Two ways to give CATIA the rotation axis, tried in this order:
+        #   1. in-document: the origin plane (axis through the origin) or a
+        #      GSD line built in the patterned part itself. Live-verified on
+        #      V5-6R2024 (B34 SP4), where it also works in parts that already
+        #      contain geometrical sets.
+        #   2. donor document: a line minted in a throw-away document. This is
+        #      the V5R20 recipe; on B34 the reference it yields is rejected at
+        #      update time ("UpdateObject failed"), so it is only a fallback.
+        strategies = [
+            ("in-document axis", lambda p: self._in_document_axis(p, axis, center)),
+            ("donor-document axis", lambda p: self._donor_axis(p, axis, center)),
+        ]
+        failures: list[str] = []
+        pattern = None
+        used = ""
+        before = None
+        for label, make_refs in strategies:
+            try:
+                center_ref, axis_ref = make_refs(part)
+                # The donor strategy switches the active document and back.
+                part = self.conn.get_active_part()
+                body = self.conn.get_active_part_body()
+                sf = part.ShapeFactory
+                feature = self._get_last_shape(args.get("feature_name"))
+                if before is None:
+                    before = self._body_volume_mm3(part, body)
+                part.InWorkObject = body
+                # AddNewCircPattern takes 12 parameters; instances around the
+                # axis belong in the ANGULAR slot (3rd). Flags as
+                # field-validated (4 bosses at radius 40, angles 0/90/180/270
+                # on V5R20; 4 bosses at radius 30 on B34).
+                pattern = sf.AddNewCircPattern(
+                    feature,
+                    1, count,              # radial copies, angular copies
+                    0.0, angular_spacing,  # radial step, angular step (deg)
+                    1, 1,                  # position of the original
+                    center_ref, axis_ref,  # rotation center, axis
+                    False,                 # reversed rotation axis
+                    0.0,                   # rotation angle
+                    False,                 # radius aligned
+                )
+                # On rejection this deletes the broken feature and raises.
+                self._safe_update(part, pattern)
+                used = label
+                break
+            except Exception as error:  # noqa: BLE001 -- try the next strategy
+                pattern = None
+                failures.append(f"{label}: {error}")
+        if pattern is None:
+            raise RuntimeError(
+                "CATIA rejected the circular pattern with every rotation-axis "
+                "strategy tried. " + " | ".join(failures)
+            )
 
-        before = self._body_volume_mm3(part, body)
-        part.InWorkObject = body
-        # AddNewCircPattern takes 12 parameters; instances around the axis
-        # belong in the ANGULAR slot (3rd). Flags as field-validated
-        # (4 bosses at radius 40, angles 0/90/180/270 on V5R20).
-        pattern = sf.AddNewCircPattern(
-            feature,
-            1, count,              # radial copies, angular copies
-            0.0, angular_spacing,  # radial step, angular step (deg)
-            1, 1,                  # position of the original
-            center_ref, axis_ref,  # rotation center (from axis line), axis
-            False,                 # reversed rotation axis
-            0.0,                   # rotation angle
-            False,                 # radius aligned
-        )
-
-        self._safe_update(part, pattern)
         self.conn.refresh_display()
         after = self._body_volume_mm3(part, body)
         effect = ""
@@ -1338,7 +1415,7 @@ class PartDesignTools:
         return (
             f"Circular pattern '{pattern.Name}' created: {count} instances, "
             f"{angular_spacing} deg spacing around the {axis.upper()} axis "
-            f"through {center}." + effect
+            f"through {center} (rotation axis: {used})." + effect
         )
 
     def _user_pattern(self, args: dict[str, Any]) -> str:
