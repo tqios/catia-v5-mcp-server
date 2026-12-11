@@ -100,6 +100,31 @@ class SketcherTools:
                 },
             },
             {
+                "name": "catia_sketch_polyline",
+                "description": (
+                    "Draw connected straight lines through a list of [x, y] points in the active "
+                    "sketch (mm). With closed=true the last point is joined back to the first, "
+                    "giving a closed profile such as an L-shape or a triangle."
+                ),
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "points": {
+                            "type": "array",
+                            "minItems": 2,
+                            "items": {"type": "array", "items": {"type": "number"}, "minItems": 2, "maxItems": 2},
+                            "description": "Points [x, y] in mm, in drawing order",
+                        },
+                        "closed": {
+                            "type": "boolean",
+                            "description": "Join the last point back to the first (default false)",
+                            "default": False,
+                        },
+                    },
+                    "required": ["points"],
+                },
+            },
+            {
                 "name": "catia_sketch_rectangle",
                 "description": (
                     "Draw a rectangle in the active sketch defined by two opposite corners. "
@@ -271,6 +296,8 @@ class SketcherTools:
                     arguments["x1"], arguments["y1"],
                     arguments["x2"], arguments["y2"],
                 )
+            case "catia_sketch_polyline":
+                return self._draw_polyline(arguments["points"], arguments.get("closed", False))
             case "catia_sketch_rectangle":
                 return self._draw_rectangle(
                     arguments["x1"], arguments["y1"],
@@ -477,6 +504,20 @@ class SketcherTools:
         factory = self._active_factory
         line = factory.CreateLine(x1, y1, x2, y2)
         return f"Line created from ({x1}, {y1}) to ({x2}, {y2}) mm"
+
+    def _draw_polyline(self, points: list[list[float]], closed: bool = False) -> str:
+        if len(points) < 2:
+            raise ValueError("A polyline needs at least 2 points.")
+        if closed and len(points) < 3:
+            raise ValueError("A closed polyline needs at least 3 points.")
+        self._ensure_sketch_open()
+        factory = self._active_factory
+        pairs = list(zip(points, points[1:]))
+        if closed:
+            pairs.append((points[-1], points[0]))
+        for (x1, y1), (x2, y2) in pairs:
+            factory.CreateLine(x1, y1, x2, y2)
+        return f"Polyline created through {len(points)} points ({len(pairs)} lines)" + (" (closed)" if closed else "")
 
     def _draw_rectangle(self, x1: float, y1: float, x2: float, y2: float) -> str:
         self._ensure_sketch_open()

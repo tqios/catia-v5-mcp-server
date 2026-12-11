@@ -28,6 +28,7 @@ from catia_mcp.tools.knowledge import KnowledgeTools
 from catia_mcp.tools.kinematics import KinematicsTools
 from catia_mcp.tools.measurement import MeasurementTools
 from catia_mcp.tools.part_design import PartDesignTools
+from catia_mcp.tools.profile import ProfileTools
 from catia_mcp.tools.sketcher import SketcherTools
 
 logging.basicConfig(
@@ -110,6 +111,7 @@ class CATIAMCPServer:
         self.document_tools = DocumentTools(self.connection)
         self.sketcher_tools = SketcherTools(self.connection)
         self.part_design_tools = PartDesignTools(self.connection)
+        self.profile_tools = ProfileTools(self.connection, self.sketcher_tools, self.part_design_tools)
         self.gsd_tools = GSDTools(self.connection)
         self.diagnostics_tools = DiagnosticsTools(self.connection)
         self.drafting_tools = DraftingTools(self.connection)
@@ -122,6 +124,7 @@ class CATIAMCPServer:
             self.document_tools,
             self.sketcher_tools,
             self.part_design_tools,
+            self.profile_tools,
             self.gsd_tools,
             self.diagnostics_tools,
             self.drafting_tools,
