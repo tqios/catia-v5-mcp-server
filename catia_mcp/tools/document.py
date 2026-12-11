@@ -79,7 +79,12 @@ class DocumentTools:
             },
             {
                 "name": "catia_open_document",
-                "description": "Open an existing CATIA document from a file path (.CATPart, .CATProduct, .CATDrawing).",
+                "description": (
+                    "Open an existing CATIA document from a file path (.CATPart, .CATProduct, "
+                    ".CATDrawing). A document that is already open is activated instead of "
+                    "being reloaded, so unsaved changes are never lost and no dialog opens. "
+                    "A missing file fails with FILE_NOT_FOUND."
+                ),
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -226,7 +231,26 @@ class DocumentTools:
 
     def _open_document(self, file_path: str) -> str:
         self.conn.ensure_connected()
+        if not os.path.isfile(file_path):
+            raise FileNotFoundError(f"'{file_path}' does not exist. Nothing was opened.")
         docs = self.conn.documents
+        # Opening a file that is already open makes CATIA ask "Do you want to
+        # reopen?", a modal dialog that blocks the worker. Opening is made
+        # idempotent instead: the open document is brought to the front, not reloaded.
+        target = os.path.normcase(os.path.abspath(file_path))
+        for index in range(1, docs.Count + 1):
+            existing = docs.Item(index)
+            try:
+                same = os.path.normcase(os.path.abspath(str(existing.FullName))) == target
+            except Exception:  # noqa: BLE001 -- e.g. a document that was never saved
+                continue
+            if same:
+                existing.Activate()
+                note = " It has unsaved changes, which were kept." if self._is_modified(existing) else ""
+                return (
+                    f"Document '{existing.Name}' was already open; it is now the active "
+                    f"document (not reloaded from disk).{note}"
+                )
         doc = docs.Open(file_path)
         return f"Opened document: '{doc.Name}' from {file_path}"
 

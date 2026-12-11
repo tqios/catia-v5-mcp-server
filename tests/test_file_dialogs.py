@@ -9,6 +9,7 @@ and only suppress the dialog when the caller asked for the destructive outcome.
 from __future__ import annotations
 
 import asyncio
+import os
 from types import SimpleNamespace
 
 import pytest
@@ -273,3 +274,97 @@ def test_server_reports_unsaved_changes(monkeypatch):
 
     data = asyncio.run(run()).structuredContent
     assert data["code"] == "UNSAVED_CHANGES" and data["effects"]["modified"] is False
+
+
+# ---------------------------------------------------------------- open
+class FakeDocuments:
+    def __init__(self, docs: list) -> None:
+        self._docs = docs
+        self.opened: list[str] = []
+
+    @property
+    def Count(self) -> int:
+        return len(self._docs)
+
+    def Item(self, index: int):
+        return self._docs[index - 1]
+
+    def Open(self, path: str):
+        self.opened.append(path)
+        return SimpleNamespace(Name=path.replace("\\", "/").rsplit("/", 1)[-1])
+
+
+def open_doc_fixture(tmp_path, *, already_open: bool, saved: bool = True):
+    target = tmp_path / "Part_A.CATPart"
+    target.write_text("x")
+    activated: list[str] = []
+    docs = []
+    if already_open:
+        docs.append(SimpleNamespace(
+            Name="Part_A.CATPart", FullName=str(target), Saved=saved,
+            Activate=lambda: activated.append("Part_A.CATPart"),
+        ))
+    # a never-saved document has no folder in its FullName; it must not be mistaken for the file
+    docs.append(SimpleNamespace(Name="Part1.CATPart", FullName="Part1.CATPart", Saved=False,
+                                Activate=lambda: activated.append("Part1.CATPart")))
+    conn = FakeConnection(doc=None)
+    conn.app.Documents = FakeDocuments(docs)
+    return conn, target, activated
+
+
+def test_opening_an_already_open_file_activates_it_without_reopening(tmp_path):
+    conn, target, activated = open_doc_fixture(tmp_path, already_open=True)
+    # the same file spelled differently (forward slashes, other case on Windows)
+    spelled = str(target).replace("\\", "/")
+    if os.name == "nt":
+        spelled = spelled.upper()
+
+    message = DocumentTools(conn).execute("catia_open_document", {"file_path": spelled})
+
+    assert conn.app.Documents.opened == []  # CATIA's "reopen?" dialog was never triggered
+    assert activated == ["Part_A.CATPart"]
+    assert "already open" in message and "not reloaded" in message
+
+
+def test_already_open_with_unsaved_changes_says_they_were_kept(tmp_path):
+    conn, target, activated = open_doc_fixture(tmp_path, already_open=True, saved=False)
+
+    message = DocumentTools(conn).execute("catia_open_document", {"file_path": str(target)})
+
+    assert "unsaved changes, which were kept" in message
+    assert conn.app.Documents.opened == []
+
+
+def test_a_file_that_is_not_open_is_opened_normally(tmp_path):
+    conn, target, activated = open_doc_fixture(tmp_path, already_open=False)
+
+    message = DocumentTools(conn).execute("catia_open_document", {"file_path": str(target)})
+
+    assert conn.app.Documents.opened == [str(target)]
+    assert activated == [] and message.startswith("Opened document")
+
+
+def test_a_missing_file_is_reported_without_calling_catia(tmp_path):
+    conn, _, _ = open_doc_fixture(tmp_path, already_open=False)
+
+    with pytest.raises(FileNotFoundError, match="does not exist"):
+        DocumentTools(conn).execute("catia_open_document", {"file_path": str(tmp_path / "nope.CATPart")})
+    assert conn.app.Documents.opened == []
+
+
+def test_server_reports_file_not_found_as_untouched(monkeypatch):
+    async def run():
+        server = CATIAMCPServer()
+        monkeypatch.setattr(server.connection, "ensure_connected", lambda: None)
+
+        def execute(name, arguments):
+            raise FileNotFoundError("missing")
+
+        monkeypatch.setattr(server.document_tools, "execute", execute)
+        try:
+            return await server.call_tool("catia_open_document", {"file_path": "x.CATPart"})
+        finally:
+            await server.close()
+
+    data = asyncio.run(run()).structuredContent
+    assert data["code"] == "FILE_NOT_FOUND" and data["effects"]["modified"] is False

@@ -203,6 +203,8 @@ class CATIAMCPServer:
             logger.exception("Tool failed: %s: %s", name, error)  # noqa: TRY401 -- log preview includes the error message
             if isinstance(error, FileExistsError):
                 code = "FILE_EXISTS"
+            elif isinstance(error, FileNotFoundError):
+                code = "FILE_NOT_FOUND"
             elif isinstance(error, UnsavedChangesError):
                 code = "UNSAVED_CHANGES"
             elif isinstance(error, AttributeError):
@@ -220,7 +222,7 @@ class CATIAMCPServer:
                     "workbench licence can also lock methods. Run catia_diagnose for details."
                 )
             # These two are raised by a check before anything is written or closed.
-            untouched = stage == "connect" or code in {"FILE_EXISTS", "UNSAVED_CHANGES"}
+            untouched = stage == "connect" or code in {"FILE_EXISTS", "FILE_NOT_FOUND", "UNSAVED_CHANGES"}
             return failure(code, message, stage, False if untouched else None, name)
 
     async def close(self) -> None:
