@@ -54,11 +54,17 @@ This MCP server exposes **111 tools** that let an AI agent:
   binding and SPA measurement rejects 2D sketch elements.
 - **V5-6 2020**: full tool surface in active use by contributors.
 - **V5-6R2024 (B34 SP4)**: the [live smoke test](#live-smoke-test) passes every
-  step (58 with the default options). Its first run on this release found three
-  problems that are fixed here: circular patterns (the axis minted in a donor
-  document is rejected on B34, so the axis is now built inside the part), holes
-  that drilled out of the material and still reported success, and file dialogs
-  that froze the server. One behaviour to know: `catia_list_faces` and
+  step (198 with `--with-drawing`) except one known issue. Running it on this
+  release found problems that are fixed here: circular patterns (the axis minted
+  in a donor document is rejected on B34, so the axis is now built inside the
+  part), holes that drilled out of the material and still reported success,
+  chamfers that read the angle as a second length (mode 0 is "two lengths"),
+  component positions that always read zero (ByRef array, so `catia_move_component`
+  wrote back a zero matrix), and file dialogs that froze the server ("overwrite?",
+  "save changes?", "already open, reopen?"). Known issue, not understood yet:
+  `catia_draft` is rejected by CATIA (`AddNewDraft`) for every face and every
+  neutral-element, mode and parting variant tried. One behaviour to know:
+  `catia_list_faces` and
   `catia_list_edges` list the topology of the **last feature** (after a hole,
   only the hole's faces), not of the whole solid, so select or measure while the
   feature you care about is the last one.
@@ -350,7 +356,7 @@ CATIA V5 Application
 | `catia_disconnect` | Disconnect from CATIA V5 |
 | `catia_new_part` | Create a new Part document |
 | `catia_new_product` | Create a new Product (assembly) |
-| `catia_open_document` | Open an existing document |
+| `catia_open_document` | Open an existing document. A file that is already open is activated, not reloaded (no "reopen?" dialog, unsaved changes are kept); a missing file fails with `FILE_NOT_FOUND` |
 | `catia_save_document` | Save / Save As. Save As onto an existing file fails with `FILE_EXISTS` unless `overwrite=true`; a never-saved document needs `file_path` |
 | `catia_close_document` | Close active document. A document with unsaved changes fails with `UNSAVED_CHANGES` unless `save=true` (save in place first) or `discard_changes=true` |
 | `catia_list_documents` | List all open documents |
@@ -368,7 +374,7 @@ CATIA V5 Application
 | `catia_sketch_arc` | Draw an arc |
 | `catia_sketch_spline` | Draw a spline through points |
 | `catia_sketch_point` | Create a point |
-| `catia_sketch_constraint` | Add dimensional/geometric constraint |
+| `catia_sketch_constraint` | Add dimensional/geometric constraint. Indices are those of `catia_sketch_get_geometry`; index 1 is the sketch's `AbsoluteAxis` and cannot be constrained |
 | `catia_sketch_get_geometry` | List sketch geometry elements |
 
 ### Part Design Tools (27)
@@ -379,7 +385,7 @@ CATIA V5 Application
 | `catia_shaft` | Shaft (revolution) |
 | `catia_groove` | Groove (revolution cut) |
 | `catia_fillet` | Fillet (edge rounding) |
-| `catia_chamfer` | Chamfer (edge bevel) |
+| `catia_chamfer` | Chamfer (edge bevel) by length and angle; on V5-6R2024 it needs an `edge_name` |
 | `catia_hole` | Hole (simple, counterbored, countersunk). Flips its direction when the first one removes no material (or set `reverse`), reports the removed volume, and warns when a plain blind hole removes more or less than D x depth |
 | `catia_rect_pattern` | Rectangular pattern |
 | `catia_circ_pattern` | Circular pattern around a chosen axis and center. The axis is built inside the part (origin plane normal, or a line in a `CATIA_MCP_Pattern_Axes` geometrical set for an off-origin center); the donor-document recipe of older releases is the fallback |
@@ -510,7 +516,13 @@ client uses (router, schema validation, connection check) and compares what
 CATIA measures with closed-form values, so a tool that returns OK without
 changing the model counts as a failure. It builds a box, pads, pockets, patterns,
 drills, fillets, edits a parameter, exports, saves and assembles, all in
-documents it creates itself.
+documents it creates itself. Beyond that core run it covers the sketch tools
+(line, arc, spline, constraints), chamfer, shell, thickness, mirror, shaft and
+groove, rectangular and user patterns, bodies with Boolean add/remove, split
+and delete, parameters and formulas, and assembly move and offset constraints.
+A step marked `known` names a problem that is understood but not fixed: its
+failure is listed as KNOWN and does not fail the run, and it shows as PASS the
+day it is fixed. `--quick` skips the extended part.
 
 ```bash
 python scripts/live_smoke_test.py                  # refuses to start if documents are open
@@ -552,6 +564,7 @@ The two dialogs behind most freezes no longer open: "overwrite this file?" and
 | `INVALID_ARGUMENT` | The input does not match the tool's schema | `false` |
 | `UNKNOWN_TOOL` / `READ_ONLY_MODE` | No such tool, or it is not exposed in read-only mode | `false` |
 | `FILE_EXISTS` | An export, screenshot or Save As would replace a file; pass `overwrite=true` to allow it | `false` |
+| `FILE_NOT_FOUND` | `catia_open_document` was given a path that does not exist | `false` |
 | `UNSAVED_CHANGES` | The document being closed has unsaved changes; pass `save=true` or `discard_changes=true` | `false` |
 | `UNSUPPORTED_CAPABILITY` | A CATIA automation method did not resolve (see the `gen_py` cache entry below) | unknown |
 | `COM_ERROR` | CATIA rejected the call | `false` if it failed while connecting, otherwise unknown: inspect the model |
