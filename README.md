@@ -14,10 +14,11 @@ The first open-source MCP server for CATIA V5. Drive parametric CAD modeling, me
 
 ## What it does
 
-This MCP server exposes **111 tools** that let an AI agent:
+This MCP server exposes **113 tools** that let an AI agent:
 
 - **Create and manage documents** — new Part, Product (assembly), open, save, close
-- **2D Sketching** — lines, rectangles, circles, arcs, splines, points, constraints
+- **2D Sketching** — lines, polylines, rectangles, circles, arcs, splines, points, constraints; on origin planes, offset planes, faces or named planes
+- **Profile to solid in one call** — `catia_extrude_profile`: outer outline plus holes, padded or pocketed
 - **Part Design** — Pad, Pocket, Shaft, Groove, Fillet, Chamfer, Hole, Shell, Draft, Thickness, Split Solid, Patterns (rectangular/circular/user), Mirror, Body management, Boolean operations (Add, Remove, Intersect, Assemble, Union Trim)
 - **Generative Shape Design (GSD)** — 3D wireframe (points, lines, planes, splines, circles), Multi-sections Surface (loft), Sweep, Extrude, Revolve, Fill, Blend, Offset, Join, Split, Trim, Symmetry, ThickSurface/CloseSurface to solids
 - **Assembly** — add components, Fix/Coincidence/Offset/Angle constraints, move/rotate
@@ -54,7 +55,7 @@ This MCP server exposes **111 tools** that let an AI agent:
   binding and SPA measurement rejects 2D sketch elements.
 - **V5-6 2020**: full tool surface in active use by contributors.
 - **V5-6R2024 (B34 SP4)**: the [live smoke test](#live-smoke-test) passes every
-  step (290 with `--with-drawing`), with no known issues. Running it on this
+  step (323 with `--with-drawing`), with no known issues. Running it on this
   release found problems that are fixed here: circular patterns (the axis minted
   in a donor document is rejected on B34, so the axis is now built inside the
   part), holes that drilled out of the material and still reported success,
@@ -309,7 +310,8 @@ catia-v5-mcp-server/
 │   └── tools/
 │       ├── __init__.py
 │       ├── document.py      # Document management (9 tools)
-│       ├── sketcher.py      # 2D Sketch tools (11 tools)
+│       ├── sketcher.py      # 2D Sketch tools (12 tools)
+│       ├── profile.py       # Whole profile + extrusion in one call (1 tool)
 │       ├── part_design.py   # 3D Part Design features, bodies & Booleans (27 tools)
 │       ├── gsd.py           # Generative Shape Design — wireframe & surfaces (24 tools)
 │       ├── assembly.py      # Assembly/Product tools (9 tools)
@@ -362,12 +364,13 @@ CATIA V5 Application
 | `catia_list_documents` | List all open documents |
 | `catia_get_active_document_info` | Get detailed info about active document |
 
-### Sketcher Tools (11)
+### Sketcher Tools (12)
 | Tool | Description |
 |------|-------------|
 | `catia_create_sketch` | Create a sketch on an origin plane (XY/YZ/ZX), that plane shifted by `offset` mm, a planar `face` (`Face.N`), or an existing planar element (`plane_name`); the answer gives the sketch axes in 3D |
 | `catia_close_sketch` | Close sketch, return to Part Design |
 | `catia_sketch_line` | Draw a line |
+| `catia_sketch_polyline` | Draw connected lines through a list of points, optionally closed |
 | `catia_sketch_rectangle` | Draw a rectangle (2 corners) |
 | `catia_sketch_centered_rectangle` | Draw a centered rectangle |
 | `catia_sketch_circle` | Draw a circle |
@@ -432,6 +435,19 @@ heuristic for concave ones). Edges report `type` (`line`, `circle`, `curve`),
 `axis` (circles). Sketch wires inside the body are not counted as edges.
 `describe=false` lists names only, which is faster on large parts. Units and
 behaviour were measured on V5-6R2024 (B34 SP4).
+
+### Profile Tools (1)
+| Tool | Description |
+|------|-------------|
+| `catia_extrude_profile` | Sketch closed loops (polyline, rectangle, centered rectangle, circle) on an origin plane, offset plane, face or named plane, then pad or pocket them: a plate with holes is one call. Input is validated before CATIA is touched |
+
+```text
+catia_extrude_profile length=10 loops=[
+  {shape: "centered_rectangle", width: 100, height: 60},
+  {shape: "circle", cx: 20, cy: 0, radius: 5},
+  {shape: "circle", cx: -20, cy: 0, radius: 5}]                     plate with two holes
+catia_extrude_profile face="Face.6" mode="pocket" length=5 loops=[{shape: "circle", radius: 5}]
+```
 
 ### Sketching on a face or an offset plane
 
