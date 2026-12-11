@@ -54,7 +54,7 @@ This MCP server exposes **111 tools** that let an AI agent:
   binding and SPA measurement rejects 2D sketch elements.
 - **V5-6 2020**: full tool surface in active use by contributors.
 - **V5-6R2024 (B34 SP4)**: the [live smoke test](#live-smoke-test) passes every
-  step (198 with `--with-drawing`) except one known issue. Running it on this
+  step (218 with `--with-drawing`) except one known issue. Running it on this
   release found problems that are fixed here: circular patterns (the axis minted
   in a donor document is rejected on B34, so the axis is now built inside the
   part), holes that drilled out of the material and still reported success,
@@ -63,11 +63,11 @@ This MCP server exposes **111 tools** that let an AI agent:
   wrote back a zero matrix), and file dialogs that froze the server ("overwrite?",
   "save changes?", "already open, reopen?"). Known issue, not understood yet:
   `catia_draft` is rejected by CATIA (`AddNewDraft`) for every face and every
-  neutral-element, mode and parting variant tried. One behaviour to know:
-  `catia_list_faces` and
-  `catia_list_edges` list the topology of the **last feature** (after a hole,
-  only the hole's faces), not of the whole solid, so select or measure while the
-  feature you care about is the last one.
+  neutral-element, mode and parting variant tried. Two more fixes from the same
+  runs: `catia_list_faces` / `catia_list_edges` listed only the last feature's
+  topology (now the whole body, with geometry and queries, see
+  [Choosing faces and edges](#choosing-faces-and-edges)), and
+  `catia_measure_distance` reported millimetres multiplied by 1000.
 - **Working alongside the agent**: a contributor reports dimensioning and
   testing by hand in the same CATIA session while an agent runs tools in
   the background, for a whole night, without conflicts. The automation
@@ -397,8 +397,8 @@ CATIA V5 Application
 | `catia_split_solid` | Split the active solid body with a plane or surface |
 | `catia_list_features` | List features in body |
 | `catia_delete_feature` | Delete a feature by name |
-| `catia_list_edges` | List edges of the final solid as indexed Edge.N names |
-| `catia_list_faces` | List faces of the final solid as indexed Face.N names |
+| `catia_list_edges` | List the edges of the whole body as indexed Edge.N names with type, length, points and direction/center; filter and sort by geometry |
+| `catia_list_faces` | List the faces of the whole body as indexed Face.N names with type, area, center and outward normal; filter and sort by geometry |
 | `catia_create_body` | Create a new Part Design Body and make it active |
 | `catia_set_active_body` | Set the active InWorkObject to an existing Body |
 | `catia_list_bodies` | List Part Design Bodies, feature counts, and active status |
@@ -407,6 +407,31 @@ CATIA V5 Application
 | `catia_boolean_intersect` | Boolean Intersect two bodies |
 | `catia_boolean_assemble` | Boolean Assemble a reference body into a target body |
 | `catia_boolean_union_trim` | Boolean Union Trim between two bodies |
+
+### Choosing faces and edges
+
+`Face.N` and `Edge.N` are positions in CATIA's enumeration of the whole body, so
+they **change whenever the model changes**. Do not remember them: ask for the one
+you need by geometry, then use it at once.
+
+```text
+catia_list_faces  normal="+z"  sort_by="-z"  limit=1      the top face
+catia_list_faces  normal="-x"  sort_by="x"   limit=1      the face on the -x side
+catia_list_faces  type="round" max_area_mm2=200           small cylindrical faces
+catia_list_edges  type="line"  direction="x" sort_by="-length" limit=1
+catia_list_edges  type="circle"                           hole and boss rims
+```
+
+Every item keeps its original index, so the name from the answer goes straight into
+`catia_fillet`, `catia_chamfer`, `catia_shell`, `catia_thickness` or
+`catia_measure_distance`. Faces report `type` (`plane`, `round` for cylinders, cones
+and spheres, `other`), `area_mm2`, `center`, and for planes an outward `normal`
+(pointing away from the solid's centre of gravity: exact for convex faces, a
+heuristic for concave ones). Edges report `type` (`line`, `circle`, `curve`),
+`length_mm`, `start`/`mid`/`end`, and `direction` (lines) or `center`, `radius_mm`,
+`axis` (circles). Sketch wires inside the body are not counted as edges.
+`describe=false` lists names only, which is faster on large parts. Units and
+behaviour were measured on V5-6R2024 (B34 SP4).
 
 ### Generative Shape Design Tools (24)
 | Tool | Description |
