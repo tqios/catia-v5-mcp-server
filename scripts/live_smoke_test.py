@@ -968,6 +968,20 @@ def run_extended(run: Runner, part_a: str) -> None:
             (f"{p}: delete the split", lambda: call(
                 "catia_delete_feature", feature_name=re.search(r"Split\.\d+", S["split"]).group(0))),
             volume_is(f"{p}: whole again", 16000.0 + cyl - math.pi * 5**2 * 10),
+            # A multi-body part often keeps its solid outside the active body (the real flange part
+            # has an empty '#Final Part' active and the solids in two other bodies).
+            (f"{p}: inertia of a named body", lambda: close_to(
+                json.loads(call("catia_get_inertia", body_name="PartBody"))["volume_mm3"],
+                16000.0 + cyl - math.pi * 5**2 * 10, "PartBody volume by name")),
+            (f"{p}: bounding box of a named body", lambda: _expect(
+                json.loads(call("catia_get_bounding_box", body_name="PartBody"))["max"]["x"], 70.0, "max x")),
+            (f"{p}: an empty active body", lambda: call("catia_create_body", name="EmptyBody")),
+            (f"{p}: ...points at the bodies that have solids", lambda: (
+                lambda text: text if "Bodies that do: PartBody" in text else (_ for _ in ()).throw(
+                    AssertionError(f"no hint in: {text[:200]}")))(call("catia_list_faces"))[:140]),
+            (f"{p}: ...and measuring it is refused with the same hint", lambda: refused(
+                run, "COM_ERROR", "catia_get_inertia")),
+            (f"{p}: back to PartBody for the next step", lambda: call("catia_set_active_body", body_name="PartBody")),
         ]
     )
 
@@ -987,6 +1001,10 @@ def run_extended(run: Runner, part_a: str) -> None:
             call("catia_list_relations") if "Rel_Test" in call("catia_list_relations") else (_ for _ in ()).throw(
                 AssertionError("Rel_Test not listed")))[:80]),
         (f"{p}: delete_relation", lambda: call("catia_delete_relation", name="Rel_Test")),
+        (f"{p}: parameters come in windows", lambda: (
+            lambda page: f"{page['shown']} of {page['total']}" if page.get("shown") == 1 and page.get("total", 0) > 1
+            and page.get("next_offset") == 1 else (_ for _ in ()).throw(AssertionError(f"{page}")))(
+            json.loads(call("catia_get_parameters", limit=1)))),
     ])
 
     # ---- assembly: move, offset constraint --------------------------------------------------
