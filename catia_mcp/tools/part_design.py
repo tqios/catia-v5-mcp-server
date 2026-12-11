@@ -595,8 +595,9 @@ class PartDesignTools:
                 "name": "catia_list_edges",
                 "description": (
                     "List the edges of the whole body as indexed names (Edge.N) with their "
-                    "geometry: type (line, circle, curve), length_mm, start/mid/end points, "
-                    "and direction (lines) or center/radius/axis (circles), all in mm. "
+                    "geometry: type (line, circle = closed, arc = part of a circle, curve), "
+                    "length_mm, start/mid/end points, and direction (lines) or center/radius/axis "
+                    "(circles and arcs), all in mm. "
                     "The indices feed fillet, chamfer, measure_distance and patterns, but "
                     "they are positions that change whenever the model changes: choose the "
                     "edge by geometry with the filters here, then use it at once. Filters: "
@@ -616,7 +617,7 @@ class PartDesignTools:
                             "description": "Read each edge's geometry (default true). false lists names only, faster on big parts; filters need true.",
                             "default": True,
                         },
-                        "type": {"type": "string", "enum": ["line", "circle", "curve"]},
+                        "type": {"type": "string", "enum": ["line", "circle", "arc", "curve"]},
                         "direction": {
                             "description": "Keep lines parallel to this axis ('x', 'y', 'z'; with a sign, '+z', to also match the sense) or to [x, y, z]",
                         },
@@ -1887,20 +1888,9 @@ class PartDesignTools:
         """Faces or edges of the whole body, with the geometry to choose them by."""
         self.conn.ensure_connected()
         part = self.conn.get_active_part()
-        body_name = args.get("body_name")
-        if body_name:
-            bodies = part.Bodies
-            try:
-                body = bodies.Item(body_name)
-            except Exception:
-                names = ", ".join(str(bodies.Item(i).Name) for i in range(1, bodies.Count + 1))
-                raise RuntimeError(
-                    f"No body named '{body_name}'. Top-level bodies: {names or 'none'}."
-                )
-        else:
-            body = self.conn.get_active_part_body()
+        body = self.conn.get_body(args.get("body_name"))
         if body.Shapes.Count == 0:
-            return "No solid shape in the active body yet"
+            return self.conn.empty_body_message(body)
 
         if kind == "Face":
             filters = {

@@ -286,6 +286,39 @@ class CATIAConnection:
         body = resolve_in_work_body(part)
         return body if body is not None else part.MainBody
 
+    def get_body(self, body_name: str | None = None) -> Any:
+        """The named Part Design body, or the active one when no name is given."""
+        if not body_name:
+            return self.get_active_part_body()
+        bodies = self.get_active_part().Bodies
+        for index in range(1, bodies.Count + 1):
+            if str(bodies.Item(index).Name) == body_name:
+                return bodies.Item(index)
+        names = ", ".join(str(bodies.Item(i).Name) for i in range(1, bodies.Count + 1))
+        raise RuntimeError(f"No body named '{body_name}'. Top-level bodies: {names or 'none'}.")
+
+    def other_bodies_with_features(self, body: Any) -> list[str]:
+        """'Name (n features)' for each OTHER body that has features, to point an empty-body
+        message at where the solid is. Multi-body parts often keep the work outside the main body."""
+        found = []
+        try:
+            bodies = self.get_active_part().Bodies
+            for index in range(1, bodies.Count + 1):
+                other = bodies.Item(index)
+                if str(other.Name) != str(body.Name) and other.Shapes.Count:
+                    found.append(f"{other.Name} ({other.Shapes.Count} features)")
+        except Exception:  # noqa: BLE001 -- a hint only
+            pass
+        return found
+
+    def empty_body_message(self, body: Any) -> str:
+        """Why a body gave no topology, with where to look instead."""
+        text = f"Body '{body.Name}' has no solid features"
+        others = self.other_bodies_with_features(body)
+        if others:
+            text += f". Bodies that do: {', '.join(others)}. Pass body_name to use one of them"
+        return text
+
     def get_origin_elements(self) -> dict[str, Any]:
         """Get the origin planes (XY, YZ, ZX) from the active Part."""
         part = self.get_active_part()

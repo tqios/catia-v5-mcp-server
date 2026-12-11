@@ -97,7 +97,7 @@ class MeasurementTools:
             {
                 "name": "catia_get_inertia",
                 "description": (
-                    "Get inertia properties of the active part: volume (mm3 and cm3), "
+                    "Get inertia properties of a body (the active one unless body_name is given): volume (mm3 and cm3), "
                     "surface area (mm2 and cm2), center of gravity (mm), mass in kg "
                     "(if a density is passed), inertia matrix (kg.m2, from the material "
                     "density defined in CATIA). All values are converted server-side "
@@ -110,34 +110,58 @@ class MeasurementTools:
                             "type": "number",
                             "description": "Material density in kg/m3 (optional, for mass calculation)",
                         },
+                        "body_name": {
+                            "type": "string",
+                            "description": "Body to measure (default: the active body). Parts with several bodies often keep the solid outside the main body.",
+                        },
                     },
                 },
             },
             {
                 "name": "catia_get_bounding_box",
                 "description": (
-                    "Get the bounding box of the active part from a vertex "
-                    "sweep of the final shape, in mm. Exact for planar-faced "
-                    "solids; curved faces may extend beyond the reported "
-                    "bounds (stated in the result)."
+                    "Get the bounding box of a body (the active one unless body_name is given) "
+                    "from a vertex sweep of the final shape plus the exact extent of its "
+                    "circular edges, in mm. Exact for planar faces and circular rims; "
+                    "free-form faces may extend beyond the reported bounds (stated in the result)."
                 ),
                 "inputSchema": {
                     "type": "object",
-                    "properties": {},
+                    "properties": {
+                        "body_name": {
+                            "type": "string",
+                            "description": "Body to measure (default: the active body)",
+                        },
+                    },
                 },
             },
             {
                 "name": "catia_get_parameters",
                 "description": (
-                    "List all user-defined and computed parameters of the active part. "
-                    "Includes dimensions, formulas, and design tables."
+                    "List user-defined and computed parameters of the active part: dimensions, "
+                    "formulas, design tables. A real part can have thousands, so at most 'limit' "
+                    "(default 200) are returned. When there are more, the answer is an object with "
+                    "total, shown, next_offset and a 'parameters' list; narrow it with 'filter' or "
+                    "page with 'offset'. With fewer, the answer is a plain list."
                 ),
                 "inputSchema": {
                     "type": "object",
                     "properties": {
                         "filter": {
                             "type": "string",
-                            "description": "Optional name filter (partial match)",
+                            "description": "Optional name filter (partial match, case-insensitive)",
+                        },
+                        "limit": {
+                            "type": "integer",
+                            "minimum": 1,
+                            "description": "Most parameters to return (default 200)",
+                            "default": 200,
+                        },
+                        "offset": {
+                            "type": "integer",
+                            "minimum": 0,
+                            "description": "Skip this many matching parameters (for paging)",
+                            "default": 0,
                         },
                     },
                 },
@@ -178,11 +202,13 @@ class MeasurementTools:
             case "catia_measure_distance":
                 return self._measure_distance(arguments["element1"], arguments["element2"])
             case "catia_get_inertia":
-                return self._get_inertia(arguments.get("density"))
+                return self._get_inertia(arguments.get("density"), arguments.get("body_name"))
             case "catia_get_bounding_box":
-                return self._get_bounding_box()
+                return self._get_bounding_box(arguments.get("body_name"))
             case "catia_get_parameters":
-                return self._get_parameters(arguments.get("filter"))
+                return self._get_parameters(
+                    arguments.get("filter"), arguments.get("limit", 200), arguments.get("offset", 0)
+                )
             case "catia_set_parameter":
                 return self._set_parameter(arguments["name"], arguments["value"])
             case "catia_update_part":
@@ -290,11 +316,13 @@ class MeasurementTools:
 
         return f"Minimum distance between '{elem1_name}' and '{elem2_name}': {distance:.4f} mm"
 
-    def _get_inertia(self, density: float | None = None) -> str:
+    def _get_inertia(self, density: float | None = None, body_name: str | None = None) -> str:
         self.conn.ensure_connected()
         spa = self._spa_workbench()
         part = self.conn.get_active_part()
-        body = self.conn.get_active_part_body()
+        body = self.conn.get_body(body_name)
+        if body.Shapes.Count == 0:
+            raise RuntimeError(self.conn.empty_body_message(body) + ": nothing to measure.")
         ref = part.CreateReferenceFromObject(body)
 
         measurable = _bound_measurable(spa.GetMeasurable(ref))
@@ -350,14 +378,16 @@ class MeasurementTools:
 
         return json.dumps(result, indent=2)
 
-    def _get_bounding_box(self) -> str:
+    def _get_bounding_box(self, body_name: str | None = None) -> str:
         # Measurable has no bounding-box method in any V5 release, so the
         # box is computed from the final shape's vertices (exact for
         # planar-faced solids; curved faces can extend past their vertices,
         # which the output states explicitly).
         self.conn.ensure_connected()
         part = self.conn.get_active_part()
-        body = self.conn.get_active_part_body()
+        body = self.conn.get_body(body_name)
+        if body.Shapes.Count == 0:
+            raise RuntimeError(self.conn.empty_body_message(body) + ": no bounding box.")
         from catia_mcp import topology
 
         # The vertices of the whole body, not of its last feature: after a hole or a fillet
@@ -377,22 +407,14 @@ class MeasurementTools:
         # Round shapes: the rim of a boss or a hole is a circle, which has no vertex, so a vertex
         # sweep alone misses it (a 5 mm boss on a box left the height at 30). Circles contribute
         # their exact extent; other curved edges their start, middle and end points.
-        circles = curves = 0
+        curved = 0
         edge_count, edge_refs = topology.enumerate_refs(self.conn.hso, body, "Edge", limit=300)
         for edge_ref in edge_refs:
             try:
-                edge = topology.describe_edge(self.conn.app, spa, edge_ref)
+                points = topology.edge_extent_points(self.conn.app, spa, edge_ref)
             except Exception:  # noqa: BLE001 -- an edge that cannot be read adds nothing
                 continue
-            if edge.get("type") == "circle" and "axis" in edge:
-                low, high = topology.circle_extent(edge["center"], edge["radius_mm"], edge["axis"])
-                points = [low, high]
-                circles += 1
-            elif edge.get("type") == "curve":
-                points = [edge[key] for key in ("start", "mid", "end") if key in edge]
-                curves += bool(points)
-            else:
-                continue  # a line: its end points are vertices already
+            curved += bool(points)
             for point in points:
                 xs.append(point[0])
                 ys.append(point[1])
@@ -414,9 +436,9 @@ class MeasurementTools:
                 "length_z": round(max(zs) - min(zs), 4),
             },
             "method": (
-                f"sweep over {len(refs)} vertices, {circles} circular edge(s) (exact extent) "
-                f"and {curves} other curved edge(s) (3 points each) of the final shape; "
-                "exact for planar faces and circular rims, free-form faces may extend "
+                f"sweep over {len(refs)} vertices and {curved} curved edge(s) of the final shape "
+                "(circles and arcs add their exact extent, other curves 3 points); "
+                "exact for planar faces and circular rims, free-form faces and curves may extend "
                 "beyond these bounds"
                 + (" (vertex count capped at 200)" if truncated else "")
                 + (" (edge count capped at 300)" if edges_truncated else "")
@@ -424,19 +446,34 @@ class MeasurementTools:
         }
         return json.dumps(result, indent=2)
 
-    def _get_parameters(self, name_filter: str | None = None) -> str:
+    def _get_parameters(self, name_filter: str | None = None, limit: int = 200, offset: int = 0) -> str:
+        """Parameters matching the filter, one window of at most ``limit`` at a time.
+
+        A real multi-body part has thousands (4403 in a body-panel flange part: a 934 KB answer and
+        12 s), far more than an agent can use. The names are matched first (cheap); values and
+        comments are read only for the window that is returned.
+        """
         self.conn.ensure_connected()
         part = self.conn.get_active_part()
         params = part.Parameters
+        if limit < 1 or offset < 0:
+            raise ValueError("limit must be at least 1 and offset cannot be negative.")
 
-        result = []
+        needle = name_filter.lower() if name_filter else None
+        matching: list[tuple[int, str]] = []
         for i in range(1, params.Count + 1):
-            param = params.Item(i)
-            name = param.Name
-
-            if name_filter and name_filter.lower() not in name.lower():
+            name = str(params.Item(i).Name)
+            if needle and needle not in name.lower():
                 continue
+            matching.append((i, name))
 
+        if not matching:
+            return "No parameters found" + (f" matching '{name_filter}'" if name_filter else "")
+
+        window = matching[offset:offset + limit]
+        result = []
+        for i, name in window:
+            param = params.Item(i)
             info: dict[str, Any] = {"name": name}
             try:
                 info["value"] = param.Value
@@ -446,12 +483,23 @@ class MeasurementTools:
                 info["comment"] = param.Comment
             except Exception:
                 pass
-
             result.append(info)
 
+        if len(matching) <= limit and offset == 0:
+            return json.dumps(result, indent=2, ensure_ascii=False)  # the whole answer: a plain list
         if not result:
-            return "No parameters found" + (f" matching '{name_filter}'" if name_filter else "")
-        return json.dumps(result, indent=2, ensure_ascii=False)
+            return f"offset {offset} is past the end: {len(matching)} parameters match."
+        return json.dumps(
+            {
+                "total": len(matching),
+                "shown": len(result),
+                "offset": offset,
+                "next_offset": offset + len(result) if offset + len(result) < len(matching) else None,
+                "note": "Showing a window. Narrow it with 'filter' (part of a name) or page with 'offset'.",
+                "parameters": result,
+            },
+            indent=2, ensure_ascii=False,
+        )
 
     def _set_parameter(self, name: str, value: float) -> str:
         self.conn.ensure_connected()
