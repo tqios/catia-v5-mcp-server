@@ -8,6 +8,7 @@ Body management, and Boolean operations.
 from __future__ import annotations
 
 import json
+import math
 import re
 from typing import Any
 
@@ -252,7 +253,13 @@ class PartDesignTools:
                 "name": "catia_hole",
                 "description": (
                     "Create a Hole feature at a point in the active sketch. "
-                    "Supports simple, tapered, counterbored, and countersunk holes."
+                    "Supports simple, tapered, counterbored, and countersunk holes. "
+                    "CATIA drills opposite to the sketch plane's normal, so a hole "
+                    "sketched on the face of a solid can point out of the material; "
+                    "the direction is flipped automatically when nothing is removed "
+                    "(or set 'reverse'). Depth is counted from the sketch plane: if "
+                    "that plane lies inside the solid, the hole also runs from the "
+                    "solid's boundary up to the plane."
                 ),
                 "inputSchema": {
                     "type": "object",
@@ -279,6 +286,13 @@ class PartDesignTools:
                         "sketch_name": {
                             "type": "string",
                             "description": "Sketch containing the hole center point",
+                        },
+                        "reverse": {
+                            "type": "boolean",
+                            "description": (
+                                "Drill the other way. Omit to let the server pick: it "
+                                "flips the direction when the first one removes no material."
+                            ),
                         },
                     },
                     "required": ["diameter", "depth"],
@@ -1099,6 +1113,7 @@ class PartDesignTools:
 
         # V5-6R2020: see _pad - the sketch's owning body must be in-work.
         _force_solid_inwork(part, sketch)
+        before = self._body_volume_mm3(part, body)
         # AddNewHole takes a support FACE reference; the sketch-positioned
         # form is AddNewHoleFromSketch. Diameter is a read-only Length
         # parameter object whose .Value is assigned.
@@ -1124,6 +1139,31 @@ class PartDesignTools:
         except Exception:
             part.Update()
 
+        # Live-verified on V5-6R2024 (B34 SP4): AddNewHoleFromSketch drills
+        # OPPOSITE to the sketch plane's normal. A hole sketched on a face
+        # whose material lies on the normal's side therefore removes nothing,
+        # silently. Reverse() flips it (not yet checked on other releases).
+        # Without 'reverse' in the arguments, flip when nothing was removed.
+        explicit_reverse = args.get("reverse")
+        flipped = False
+        after = self._body_volume_mm3(part, body)
+        if explicit_reverse is True:
+            hole.Reverse()
+            part.UpdateObject(hole)
+            flipped = True
+            after = self._body_volume_mm3(part, body)
+        elif explicit_reverse is None and before is not None and after is not None and after >= before:
+            hole.Reverse()
+            part.UpdateObject(hole)
+            flipped_after = self._body_volume_mm3(part, body)
+            if flipped_after is not None and flipped_after < before:
+                after = flipped_after
+                flipped = True
+            else:
+                hole.Reverse()  # neither direction cuts: restore the default
+                part.UpdateObject(hole)
+                after = self._body_volume_mm3(part, body)
+
         if args.get("threaded", False):
             # V5-6R2020: threading a hole that has not materialized yet
             # breaks the rebuild, so apply it AFTER the first update. B30
@@ -1142,7 +1182,35 @@ class PartDesignTools:
                 ) from error
             type_note += " Threaded."
         self.conn.refresh_display()
-        return f"Hole created: D{diameter} mm, depth {depth} mm. Feature: '{hole.Name}'.{type_note}"
+
+        if before is None or after is None:
+            return (
+                f"Hole created: D{diameter} mm, depth {depth} mm. Feature: '{hole.Name}'."
+                f"{type_note} (volume verification unavailable on this installation)."
+            )
+        removed = before - after
+        if removed <= 1e-6:
+            return (
+                f"FEATURE_NO_EFFECT: hole '{hole.Name}' was created in the tree but removed "
+                "no material" + (" in the requested direction" if explicit_reverse is not None
+                                 else " in either direction")
+                + f" (volume stayed {before:.1f} mm3). Check that the sketch point lies "
+                "over the solid. Delete it with catia_delete_feature."
+            )
+        flip_note = " (direction auto-flipped to reach material)" if flipped and explicit_reverse is None else ""
+        note = ""
+        expected = math.pi * (float(diameter) / 2.0) ** 2 * float(depth)
+        if hole_type == "simple" and not args.get("threaded", False) and abs(removed - expected) > 0.05 * expected:
+            note = (
+                f" WARNING: a blind D{diameter} x {depth} mm hole removes {expected:.1f} mm3 "
+                f"but {removed:.1f} mm3 left the solid. Depth is counted from the sketch plane; "
+                "if that plane lies inside the solid, the hole also runs from the solid's "
+                "boundary up to it. Sketch on the face the hole enters for an exact depth."
+            )
+        return (
+            f"Hole created: D{diameter} mm, depth {depth} mm{flip_note}. Feature: "
+            f"'{hole.Name}'.{type_note} Removed {removed:.1f} mm3 ({before:.1f} -> {after:.1f}).{note}"
+        )
 
     def _rect_pattern(self, args: dict[str, Any]) -> str:
         self.conn.ensure_connected()
