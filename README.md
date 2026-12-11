@@ -53,6 +53,15 @@ This MCP server exposes **111 tools** that let an AI agent:
   On this release, sketch point coordinates cannot be read through late
   binding and SPA measurement rejects 2D sketch elements.
 - **V5-6 2020**: full tool surface in active use by contributors.
+- **V5-6R2024 (B34 SP4)**: the [live smoke test](#live-smoke-test) passes every
+  step (58 with the default options). Its first run on this release found three
+  problems that are fixed here: circular patterns (the axis minted in a donor
+  document is rejected on B34, so the axis is now built inside the part), holes
+  that drilled out of the material and still reported success, and file dialogs
+  that froze the server. One behaviour to know: `catia_list_faces` and
+  `catia_list_edges` list the topology of the **last feature** (after a hole,
+  only the hole's faces), not of the whole solid, so select or measure while the
+  feature you care about is the last one.
 - **Working alongside the agent**: a contributor reports dimensioning and
   testing by hand in the same CATIA session while an agent runs tools in
   the background, for a whole night, without conflicts. The automation
@@ -342,8 +351,8 @@ CATIA V5 Application
 | `catia_new_part` | Create a new Part document |
 | `catia_new_product` | Create a new Product (assembly) |
 | `catia_open_document` | Open an existing document |
-| `catia_save_document` | Save / Save As |
-| `catia_close_document` | Close active document |
+| `catia_save_document` | Save / Save As. Save As onto an existing file fails with `FILE_EXISTS` unless `overwrite=true`; a never-saved document needs `file_path` |
+| `catia_close_document` | Close active document. A document with unsaved changes fails with `UNSAVED_CHANGES` unless `save=true` (save in place first) or `discard_changes=true` |
 | `catia_list_documents` | List all open documents |
 | `catia_get_active_document_info` | Get detailed info about active document |
 
@@ -371,9 +380,9 @@ CATIA V5 Application
 | `catia_groove` | Groove (revolution cut) |
 | `catia_fillet` | Fillet (edge rounding) |
 | `catia_chamfer` | Chamfer (edge bevel) |
-| `catia_hole` | Hole (simple, counterbored, countersunk) |
+| `catia_hole` | Hole (simple, counterbored, countersunk). Flips its direction when the first one removes no material (or set `reverse`), reports the removed volume, and warns when a plain blind hole removes more or less than D x depth |
 | `catia_rect_pattern` | Rectangular pattern |
-| `catia_circ_pattern` | Circular pattern around a chosen axis and center |
+| `catia_circ_pattern` | Circular pattern around a chosen axis and center. The axis is built inside the part (origin plane normal, or a line in a `CATIA_MCP_Pattern_Axes` geometrical set for an off-origin center); the donor-document recipe of older releases is the fallback |
 | `catia_user_pattern` | User pattern: copies placed on the points of a sketch |
 | `catia_mirror` | Mirror about a plane |
 | `catia_shell` | Shell (hollow out) |
@@ -447,8 +456,8 @@ CATIA V5 Application
 ### Export Tools (4)
 | Tool | Description |
 |------|-------------|
-| `catia_export` | Export to STEP/IGES/STL/3DXML/VRML |
-| `catia_screenshot` | Capture 3D view to image |
+| `catia_export` | Export to STEP/IGES/STL/3DXML/VRML. An existing file fails with `FILE_EXISTS` unless `overwrite=true` |
+| `catia_screenshot` | Capture 3D view to image. An existing file fails with `FILE_EXISTS` unless `overwrite=true` |
 | `catia_set_view` | Set view orientation |
 | `catia_fit_all` | Fit all in view |
 
@@ -494,6 +503,29 @@ Requires the **DMU Kinematics license**. Live-verified on V5-6R2020 (B30).
 |------|-------------|
 | `catia_diagnose` | Report CATIA version/release/SP and probe which automation APIs this installation exposes. Run it first when tools fail with UNSUPPORTED_CAPABILITY, and paste its output in compatibility reports |
 
+## Live smoke test
+
+`scripts/live_smoke_test.py` drives a running CATIA through the same path a
+client uses (router, schema validation, connection check) and compares what
+CATIA measures with closed-form values, so a tool that returns OK without
+changing the model counts as a failure. It builds a box, pads, pockets, patterns,
+drills, fillets, edits a parameter, exports, saves and assembles, all in
+documents it creates itself.
+
+```bash
+python scripts/live_smoke_test.py                  # refuses to start if documents are open
+python scripts/live_smoke_test.py --allow-open-docs   # leaves those documents alone
+python scripts/live_smoke_test.py --with-gsd --with-drawing
+```
+
+- It never closes anything unless you pass `--close-created`, and then only the
+  documents it created. Without that flag the documents it made stay open and are
+  listed at the end.
+- Output files and `smoke_report.json` (steps, timings, `catia_diagnose` output)
+  go to `smoke_out/`, which is git-ignored. Attach the report to a compatibility
+  issue.
+- Do not touch CATIA while it runs: most tools act on the active document.
+
 ## Troubleshooting
 
 ### Structured tool errors and cancellation
@@ -503,13 +535,31 @@ Errors returned by the server boundary for all tools now set MCP
 `message`, `operation_id`, `tool`, `data`, `effects`, `diagnostics`, `warnings`
 and `recovery`. The text content contains the same JSON. Clients should inspect
 `isError` and the error code rather than matching a plain-text error phrase.
-Successful text responses and input schemas remain unchanged.
+Successful responses stay plain text. Input schemas only gained optional
+arguments (`overwrite`, `discard_changes`, `reverse`); nothing that was required
+before changed.
 
 An ordinary exception, including `ValueError`, does not block the next call.
 Cancelling a request does not cancel its COM operation: the STA worker finishes
 that operation before running queued calls. Cancellation does not prove rollback.
 A modal dialog can still block the worker; resolve it in CATIA before continuing.
-See [runtime behavior and recovery](docs/server-runtime.md).
+The two dialogs behind most freezes no longer open: "overwrite this file?" and
+"save changes before closing?" (see the codes below). See
+[runtime behavior and recovery](docs/server-runtime.md).
+
+| `code` | Meaning | `effects.modified` |
+|---|---|---|
+| `INVALID_ARGUMENT` | The input does not match the tool's schema | `false` |
+| `UNKNOWN_TOOL` / `READ_ONLY_MODE` | No such tool, or it is not exposed in read-only mode | `false` |
+| `FILE_EXISTS` | An export, screenshot or Save As would replace a file; pass `overwrite=true` to allow it | `false` |
+| `UNSAVED_CHANGES` | The document being closed has unsaved changes; pass `save=true` or `discard_changes=true` | `false` |
+| `UNSUPPORTED_CAPABILITY` | A CATIA automation method did not resolve (see the `gen_py` cache entry below) | unknown |
+| `COM_ERROR` | CATIA rejected the call | `false` if it failed while connecting, otherwise unknown: inspect the model |
+
+A tool can also succeed as a call and still report that it did nothing: a pocket
+or hole whose text starts with `FEATURE_NO_EFFECT` was created in the tree but
+removed no material (the volume is measured before and after). Treat that as a
+failure and delete the feature.
 
 ### "AttributeError" on methods that should exist (AddNewPad, etc.)
 A stale pywin32 COM cache is the most common cause, confirmed in the field:
