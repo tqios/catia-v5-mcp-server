@@ -723,6 +723,66 @@ def run_extended(run: Runner, part_a: str) -> None:
         (f"{p}: chamfer the longest x edge", chamfer_the_longest_x_edge),
     ])
 
+    # ---- sketches on a face, an offset plane and a named plane -----------------------------
+    print("\n[extended: sketch supports]")
+    boss = math.pi * 5**2 * 5  # r5 x 5 mm, used by the sketch-on-face group below
+
+    def z_top() -> float:
+        # Height of the highest upward-facing face. (The bounding box is a vertex sweep and a
+        # round boss has no vertices, so it would still say 30 here.)
+        return faces_where(normal="+z", sort_by="-z", limit=1)[0]["center"][2]
+
+    def sketch_on(p: str, label: str, **support: Any):
+        def create() -> str:
+            message = call("catia_create_sketch", **support)
+            if "origin [0.0, 0.0, 30.0]" not in message:
+                raise AssertionError(f"expected sketch axes at z=30 in: {message}")
+            return message[:90]
+
+        return (f"{p}: {label}", create)
+
+    p = "sketch on face"
+    chain(box(p) + [
+        top_face(p),
+        (f"{p}: sketch on the top face", lambda: call("catia_create_sketch", face=S[f"{p}:top"])[:90]),
+        (f"{p}: circle r5 at (10,5)", lambda: call("catia_sketch_circle", cx=10, cy=5, radius=5)),
+        (f"{p}: close_sketch", lambda: call("catia_close_sketch")),
+        (f"{p}: pad 5", lambda: call("catia_pad", height=5)),
+        volume_is(f"{p}: box + boss", 72000.0 + boss),
+        (f"{p}: boss stands on top (z = 35)", lambda: _expect(z_top(), 35.0, "top of the part")),
+        (f"{p}: pick the big top face again", lambda: S.__setitem__(
+            f"{p}:top2", faces_where(normal="+z", min_area_mm2=1000)[0]["name"]) or S[f"{p}:top2"]),
+        (f"{p}: sketch on it", lambda: call("catia_create_sketch", face=S[f"{p}:top2"])[:90]),
+        (f"{p}: hole point (-10,0)", lambda: call("catia_sketch_point", x=-10, y=0)),
+        (f"{p}: close hole sketch", lambda: call("catia_close_sketch")),
+        (f"{p}: hole goes into the solid unaided", lambda: (
+            lambda message: message if "auto-flipped" not in message else (_ for _ in ()).throw(
+                AssertionError(f"a hole on a top-face sketch should not need flipping: {message[:160]}")))(
+            call("catia_hole", diameter=6, depth=10))),
+        volume_is(f"{p}: minus the hole", 72000.0 + boss - math.pi * 3**2 * 10),
+    ])
+    p = "sketch on offset plane"
+    chain(box(p) + [
+        sketch_on(p, "sketch on xy offset 30", plane="xy", offset=30),
+        (f"{p}: circle r5", lambda: call("catia_sketch_circle", cx=0, cy=0, radius=5)),
+        (f"{p}: close_sketch", lambda: call("catia_close_sketch")),
+        (f"{p}: pocket 5 into the box", lambda: call("catia_pocket", depth=5)),
+        volume_is(f"{p}: minus the pocket", 72000.0 - math.pi * 5**2 * 5),
+        (f"{p}: the same offset again works (plane reused)", lambda: (
+            call("catia_create_sketch", plane="xy", offset=30), call("catia_close_sketch"))[-1]),
+    ])
+    p = "sketch on named plane"
+    chain(box(p) + [
+        (f"{p}: geoset", lambda: call("catia_gsd_create_geoset", name="Planes")),
+        (f"{p}: plane at z=30", lambda: call("catia_gsd_plane_offset", base_plane="xy", offset=30, name="TopPl")),
+        sketch_on(p, "sketch on TopPl", plane_name="TopPl"),
+        (f"{p}: circle r4", lambda: call("catia_sketch_circle", cx=0, cy=0, radius=4)),
+        (f"{p}: close_sketch", lambda: call("catia_close_sketch")),
+        (f"{p}: pad 5 upward", lambda: call("catia_pad", height=5)),
+        volume_is(f"{p}: box + boss", 72000.0 + math.pi * 4**2 * 5),
+        (f"{p}: boss stands on top (z = 35)", lambda: _expect(z_top(), 35.0, "top of the part")),
+    ])
+
     # ---- revolution -----------------------------------------------------------------------
     print("\n[extended: shaft, groove]")
     p = "revolve"
