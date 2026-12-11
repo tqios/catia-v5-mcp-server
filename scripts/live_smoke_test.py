@@ -723,6 +723,34 @@ def run_extended(run: Runner, part_a: str) -> None:
         (f"{p}: chamfer the longest x edge", chamfer_the_longest_x_edge),
     ])
 
+    # ---- a feature that changes nothing must say so ------------------------------------------
+    print("\n[extended: features with no effect]")
+    p = "no effect"
+
+    def says(label: str, text: str, *needles: str) -> str:
+        missing = [needle for needle in needles if needle not in text]
+        if missing:
+            raise AssertionError(f"{label}: {text[:240]!r} lacks {missing}")
+        return text[:110]
+
+    chain(box(p) + [
+        (f"{p}: a pad reports the volume it added", lambda: says(
+            "pad", (lambda: (call("catia_create_sketch", plane="xy"),
+                             call("catia_sketch_centered_rectangle", cx=0, cy=0, width=20, height=20),
+                             call("catia_close_sketch"),
+                             call("catia_pad", height=40))[-1])(),
+            "Volume 72000.0 ->")),
+        (f"{p}: sketch inside the solid", lambda: (
+            call("catia_create_sketch", plane="xy"), call("catia_sketch_circle", cx=0, cy=0, radius=5),
+            call("catia_close_sketch"))[-1]),
+        (f"{p}: a pad that lies inside the solid is flagged", lambda: says(
+            "inner pad", call("catia_pad", height=10), "FEATURE_NO_EFFECT")),
+        (f"{p}: its volume really is unchanged", lambda: close_to(
+            volume_mm3(run), 72000.0 + 20 * 20 * 10, "volume after the useless pad", rel=0.0005)),
+        (f"{p}: mirroring a body that is already symmetric is flagged", lambda: says(
+            "mirror", call("catia_mirror", plane="yz"), "FEATURE_NO_EFFECT")),
+    ])
+
     # ---- sketches on a face, an offset plane and a named plane -----------------------------
     print("\n[extended: sketch supports]")
     boss = math.pi * 5**2 * 5  # r5 x 5 mm, used by the sketch-on-face group below
@@ -750,6 +778,8 @@ def run_extended(run: Runner, part_a: str) -> None:
         (f"{p}: pad 5", lambda: call("catia_pad", height=5)),
         volume_is(f"{p}: box + boss", 72000.0 + boss),
         (f"{p}: boss stands on top (z = 35)", lambda: _expect(z_top(), 35.0, "top of the part")),
+        (f"{p}: bounding box includes the round boss", lambda: _expect(
+            json.loads(call("catia_get_bounding_box"))["max"]["z"], 35.0, "bounding box top")),
         (f"{p}: pick the big top face again", lambda: S.__setitem__(
             f"{p}:top2", faces_where(normal="+z", min_area_mm2=1000)[0]["name"]) or S[f"{p}:top2"]),
         (f"{p}: sketch on it", lambda: call("catia_create_sketch", face=S[f"{p}:top2"])[:90]),
