@@ -54,7 +54,7 @@ This MCP server exposes **111 tools** that let an AI agent:
   binding and SPA measurement rejects 2D sketch elements.
 - **V5-6 2020**: full tool surface in active use by contributors.
 - **V5-6R2024 (B34 SP4)**: the [live smoke test](#live-smoke-test) passes every
-  step (218 with `--with-drawing`) except one known issue. Running it on this
+  step (266 with `--with-drawing`) except one known issue. Running it on this
   release found problems that are fixed here: circular patterns (the axis minted
   in a donor document is rejected on B34, so the axis is now built inside the
   part), holes that drilled out of the material and still reported success,
@@ -365,7 +365,7 @@ CATIA V5 Application
 ### Sketcher Tools (11)
 | Tool | Description |
 |------|-------------|
-| `catia_create_sketch` | Create sketch on XY/YZ/ZX plane |
+| `catia_create_sketch` | Create a sketch on an origin plane (XY/YZ/ZX), that plane shifted by `offset` mm, a planar `face` (`Face.N`), or an existing planar element (`plane_name`); the answer gives the sketch axes in 3D |
 | `catia_close_sketch` | Close sketch, return to Part Design |
 | `catia_sketch_line` | Draw a line |
 | `catia_sketch_rectangle` | Draw a rectangle (2 corners) |
@@ -432,6 +432,24 @@ heuristic for concave ones). Edges report `type` (`line`, `circle`, `curve`),
 `axis` (circles). Sketch wires inside the body are not counted as edges.
 `describe=false` lists names only, which is faster on large parts. Units and
 behaviour were measured on V5-6R2024 (B34 SP4).
+
+### Sketching on a face or an offset plane
+
+```text
+catia_list_faces   normal="+z" sort_by="-z" limit=1       -> Face.6 (the top face)
+catia_create_sketch face="Face.6"                          sketch on the top face
+catia_create_sketch plane="xy" offset=30                   sketch 30 mm above the XY plane
+catia_create_sketch plane_name="Plane.1"                   sketch on an existing plane
+```
+
+Give one support. The answer states the sketch axes in 3D (`origin`, `H`, `V`); every
+`catia_sketch_*` coordinate is in that 2D system, so a point at (10, 5) lies at
+`origin + 10*H + 5*V`. On V5-6R2024 a face sketch puts its origin where the model origin
+projects onto the face, with H and V along X and Y for a horizontal face; for other faces
+read the reported axes instead of assuming them. A sketch on a face of a solid looks along
+the outward normal: a pad grows away from the solid, a hole or pocket goes into it (a hole
+on a top-face sketch needs no direction flip). An `offset` adds a plane to the geometrical
+set `CATIA_MCP_Sketch_Planes`, reused when the same offset is asked for again.
 
 ### Generative Shape Design Tools (24)
 | Tool | Description |
