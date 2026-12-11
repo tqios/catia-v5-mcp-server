@@ -340,3 +340,66 @@ def test_a_single_edge_is_found_past_the_wires_and_out_of_range_counts_solid_edg
 
     with pytest.raises(RuntimeError, match=r"Edge\.13 is out of range: the body exposes 12 edge"):
         topology.enumerate_refs(WireSelection(), make_body(), "Edge", [13])
+
+
+# ------------------------------------------------------------------ bounding box with round shapes
+def test_circle_extent_follows_the_axis():
+    # horizontal circle (axis z): x and y extents are the radius, z has none
+    assert topology.circle_extent([10, 5, 35], 5.0, [0, 0, 1]) == ([5, 0, 35], [15, 10, 35])
+    # circle in a vertical plane (axis x)
+    low, high = topology.circle_extent([0, 0, 0], 4.0, [1, 0, 0])
+    assert low == [0, -4, -4] and high == [0, 4, 4]
+    # tilted 45 degrees about y: the x extent shrinks by cos 45
+    low, high = topology.circle_extent([0, 0, 0], 2.0, [0.7071, 0, 0.7071])
+    assert high[1] == pytest.approx(2.0) and high[0] == pytest.approx(1.4142, abs=1e-3)
+
+
+def make_box_tools(monkeypatch, *, vertices, edges):
+    from catia_mcp.tools.measurement import MeasurementTools
+
+    points = {f"v{i}": p for i, p in enumerate(vertices)}
+
+    def fake_enumerate(selection, body, kind, indices=None, limit=None):
+        if kind == "Vertex":
+            return len(vertices), list(points)[:limit]
+        return len(edges), [f"e{i}" for i in range(len(edges))][:limit]
+
+    monkeypatch.setattr(topology, "enumerate_refs", fake_enumerate)
+    monkeypatch.setattr(topology, "describe_edge", lambda app, spa, ref: edges[int(ref[1:])])
+    body = SimpleNamespace(Shapes=SimpleNamespace(Count=1))
+    conn = FakeConnection(SimpleNamespace(), body, None)
+    tools = MeasurementTools(conn)
+    tools._spa_workbench = lambda: SimpleNamespace(GetMeasurable=lambda ref: ref)  # type: ignore[method-assign]
+    tools._read_measurable_array = lambda m, method, count: points[m]  # type: ignore[method-assign]
+    return tools
+
+
+def test_a_round_boss_raises_the_bounding_box(monkeypatch):
+    box = [[x, y, z] for x in (-30, 30) for y in (-20, 20) for z in (0, 30)]
+    rim = {"type": "circle", "center": [10, 5, 35], "radius_mm": 5.0, "axis": [0, 0, 1]}
+    tools = make_box_tools(monkeypatch, vertices=box, edges=[{"type": "line"}, rim])
+
+    result = json.loads(tools.execute("catia_get_bounding_box", {}))
+
+    assert result["max"]["z"] == 35.0 and result["dimensions"]["length_z"] == 35.0
+    assert result["dimensions"]["length_x"] == 60.0  # the boss is inside the box footprint
+    assert "1 circular edge" in result["method"]
+
+
+def test_a_cylinder_has_no_vertices_but_still_gets_a_box(monkeypatch):
+    rims = [
+        {"type": "circle", "center": [0, 0, 0], "radius_mm": 10.0, "axis": [0, 0, 1]},
+        {"type": "circle", "center": [0, 0, 40], "radius_mm": 10.0, "axis": [0, 0, 1]},
+    ]
+    tools = make_box_tools(monkeypatch, vertices=[], edges=rims)
+
+    result = json.loads(tools.execute("catia_get_bounding_box", {}))
+
+    assert result["min"] == {"x": -10.0, "y": -10.0, "z": 0.0}
+    assert result["max"] == {"x": 10.0, "y": 10.0, "z": 40.0}
+
+
+def test_nothing_to_measure_is_reported(monkeypatch):
+    tools = make_box_tools(monkeypatch, vertices=[], edges=[])
+    with pytest.raises(RuntimeError, match="UNSUPPORTED_CAPABILITY"):
+        tools.execute("catia_get_bounding_box", {})

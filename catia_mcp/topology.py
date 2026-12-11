@@ -245,6 +245,13 @@ def describe_edge(app: Any, spa: Any, ref: Any) -> dict[str, Any]:
     return info
 
 
+def circle_extent(center: list[float], radius: float, axis: list[float]) -> tuple[list[float], list[float]]:
+    """Axis-aligned extent of a circle: along each axis the half-width is r * sqrt(1 - n_i^2)."""
+    unit = _norm(axis)
+    half = [radius * math.sqrt(max(0.0, 1.0 - n * n)) for n in unit]
+    return [c - h for c, h in zip(center, half)], [c + h for c, h in zip(center, half)]
+
+
 # ----------------------------------------------------------------------------- queries
 def _position(item: dict[str, Any]) -> list[float] | None:
     return item.get("center") or item.get("mid")

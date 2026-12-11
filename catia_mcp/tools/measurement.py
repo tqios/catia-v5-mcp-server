@@ -363,12 +363,6 @@ class MeasurementTools:
         # The vertices of the whole body, not of its last feature: after a hole or a fillet
         # the last feature alone would give a box around that feature only.
         count, refs = topology.enumerate_refs(self.conn.hso, body, "Vertex", limit=200)
-        if count == 0:
-            raise RuntimeError(
-                "UNSUPPORTED_CAPABILITY: the final shape exposes no "
-                "vertices (fully curved solid); a bounding box cannot be "
-                "derived through the V5 automation API."
-            )
         truncated = count > 200  # the sweep is capped at 200; stated in the output below
 
         spa = self._spa_workbench()
@@ -380,6 +374,37 @@ class MeasurementTools:
             ys.append(pt[1])
             zs.append(pt[2])
 
+        # Round shapes: the rim of a boss or a hole is a circle, which has no vertex, so a vertex
+        # sweep alone misses it (a 5 mm boss on a box left the height at 30). Circles contribute
+        # their exact extent; other curved edges their start, middle and end points.
+        circles = curves = 0
+        edge_count, edge_refs = topology.enumerate_refs(self.conn.hso, body, "Edge", limit=300)
+        for edge_ref in edge_refs:
+            try:
+                edge = topology.describe_edge(self.conn.app, spa, edge_ref)
+            except Exception:  # noqa: BLE001 -- an edge that cannot be read adds nothing
+                continue
+            if edge.get("type") == "circle" and "axis" in edge:
+                low, high = topology.circle_extent(edge["center"], edge["radius_mm"], edge["axis"])
+                points = [low, high]
+                circles += 1
+            elif edge.get("type") == "curve":
+                points = [edge[key] for key in ("start", "mid", "end") if key in edge]
+                curves += bool(points)
+            else:
+                continue  # a line: its end points are vertices already
+            for point in points:
+                xs.append(point[0])
+                ys.append(point[1])
+                zs.append(point[2])
+        if not xs:
+            raise RuntimeError(
+                "UNSUPPORTED_CAPABILITY: the final shape exposes no vertices or circular "
+                "edges (fully free-form solid); a bounding box cannot be derived through the "
+                "V5 automation API."
+            )
+        edges_truncated = edge_count > 300
+
         result = {
             "min": {"x": round(min(xs), 4), "y": round(min(ys), 4), "z": round(min(zs), 4)},
             "max": {"x": round(max(xs), 4), "y": round(max(ys), 4), "z": round(max(zs), 4)},
@@ -389,10 +414,12 @@ class MeasurementTools:
                 "length_z": round(max(zs) - min(zs), 4),
             },
             "method": (
-                f"vertex sweep over {len(refs)} vertices of the final shape; "
-                "exact for planar-faced solids, curved faces may extend "
+                f"sweep over {len(refs)} vertices, {circles} circular edge(s) (exact extent) "
+                f"and {curves} other curved edge(s) (3 points each) of the final shape; "
+                "exact for planar faces and circular rims, free-form faces may extend "
                 "beyond these bounds"
                 + (" (vertex count capped at 200)" if truncated else "")
+                + (" (edge count capped at 300)" if edges_truncated else "")
             ),
         }
         return json.dumps(result, indent=2)
