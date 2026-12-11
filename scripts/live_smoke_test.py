@@ -817,6 +817,56 @@ def run_extended(run: Runner, part_a: str) -> None:
         (f"{p}: boss stands on top (z = 35)", lambda: _expect(z_top(), 35.0, "top of the part")),
     ])
 
+    # ---- a whole profile and its extrusion in one call ---------------------------------------
+    print("\n[extended: polyline and extrude_profile]")
+    p = "polyline"
+    chain(
+        [new_part(p)]
+        + profile(p, "xy", lambda: call(
+            "catia_sketch_polyline", points=[[0, 0], [40, 0], [0, 30]], closed=True))
+        + [
+            (f"{p}: pad 10", lambda: call("catia_pad", height=10)),
+            volume_is(f"{p}: triangle 40 x 30 / 2 x 10", 6000.0),
+        ]
+    )
+    p = "extrude_profile L"
+    chain([
+        new_part(p),
+        (f"{p}: L-shaped pad in one call", lambda: call(
+            "catia_extrude_profile", length=10,
+            loops=[{"shape": "polyline", "points": [[0, 0], [60, 0], [60, 20], [20, 20], [20, 50], [0, 50]]}])[:120]),
+        volume_is(f"{p}: area 60*20 + 20*30 = 1800, times 10", 18000.0),
+    ])
+    p = "extrude_profile plate"
+    chain([
+        new_part(p),
+        (f"{p}: plate with two holes in one call", lambda: call(
+            "catia_extrude_profile", length=10, loops=[
+                {"shape": "centered_rectangle", "cx": 0, "cy": 0, "width": 100, "height": 60},
+                {"shape": "circle", "cx": 20, "cy": 0, "radius": 5},
+                {"shape": "circle", "cx": -20, "cy": 0, "radius": 5}])[:120]),
+        volume_is(f"{p}: 100 x 60 x 10 minus two r5 holes", 60000.0 - 2 * math.pi * 5**2 * 10),
+    ])
+    p = "extrude_profile on face"
+    chain(box(p) + [
+        top_face(p),
+        (f"{p}: pocket a hole from the top face", lambda: call(
+            "catia_extrude_profile", face=S[f"{p}:top"], mode="pocket", length=5,
+            loops=[{"shape": "circle", "cx": 0, "cy": 0, "radius": 5}])[:120]),
+        volume_is(f"{p}: minus the pocket", 72000.0 - math.pi * 5**2 * 5),
+    ])
+    p = "extrude_profile offset"
+    chain(box(p) + [
+        (f"{p}: pad on a plane 30 mm up", lambda: call(
+            "catia_extrude_profile", plane="xy", offset=30, length=5,
+            loops=[{"shape": "centered_rectangle", "width": 20, "height": 20}])[:120]),
+        volume_is(f"{p}: box + 20 x 20 x 5", 72000.0 + 20 * 20 * 5),
+        (f"{p}: it stands on top (z = 35)", lambda: _expect(z_top(), 35.0, "top of the part")),
+        (f"{p}: bad input is refused before CATIA is touched", lambda: refused(
+            run, "COM_ERROR", "catia_extrude_profile", length=5,
+            loops=[{"shape": "circle", "radius": 0}])),
+    ])
+
     # ---- revolution -----------------------------------------------------------------------
     print("\n[extended: shaft, groove]")
     p = "revolve"
