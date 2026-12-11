@@ -243,7 +243,7 @@ class PartDesignTools:
                         },
                         "edge_name": {
                             "type": "string",
-                            "description": "Indexed edge to chamfer ('Edge.N' from catia_list_edges). Omit to chamfer all edges of the last feature.",
+                            "description": "Indexed edge to chamfer ('Edge.N' from catia_list_edges). Omitting it tries to chamfer all edges of the last feature, which CATIA rejects on V5-6R2024: pass an edge there.",
                         },
                     },
                     "required": ["length"],
@@ -1088,16 +1088,28 @@ class PartDesignTools:
 
         # AddNewChamfer(iObjectToChamfer, iPropagation, iMode, iOrientation,
         #               iLength1, iLength2OrAngle) - 6 parameters.
-        chamfer = sf.AddNewChamfer(
-            target,
-            1,       # catTangencyChamferPropagation
-            0,       # catLengthAngleChamfer mode
-            0,       # catNoReverseChamfer orientation
-            length,
-            angle,
-        )
-
-        part.UpdateObject(chamfer)
+        # CatChamferMode: catTwoLengthChamfer = 0, catLengthAngleChamfer = 1.
+        # Mode 0 reads the last argument as a SECOND LENGTH: on V5-6R2024 a
+        # "2 mm at 45 deg" chamfer on a 40 mm edge removed 1800 mm3 (2 x 45 mm
+        # legs) instead of 80 mm3. Mode 1 removes exactly 0.5*2*2*40 = 80 mm3.
+        try:
+            chamfer = sf.AddNewChamfer(
+                target,
+                1,       # catTangencyChamferPropagation
+                1,       # catLengthAngleChamfer mode
+                0,       # catNoReverseChamfer orientation
+                length,
+                angle,
+            )
+            part.UpdateObject(chamfer)
+        except Exception as error:
+            if edge_name:
+                raise
+            raise RuntimeError(
+                "CATIA rejected a chamfer on the whole last feature. On V5-6R2024 an "
+                "edge is required: pass 'edge_name' ('Edge.N' from catia_list_edges). "
+                f"({error})"
+            ) from error
         self.conn.refresh_display()
         return f"Chamfer created: {length} mm at {angle} deg on {scope}. Feature: '{chamfer.Name}'"
 

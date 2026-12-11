@@ -493,6 +493,12 @@ class SketcherTools:
 
         def _ref(index: int, endpoint: str | None = None) -> Any:
             element = geom.Item(index)
+            if str(element.Name) == "AbsoluteAxis":
+                raise ValueError(
+                    f"geometry index {index} is the sketch's 'AbsoluteAxis', not a sketch "
+                    "element. Indices count it as 1: use the indices reported by "
+                    "catia_sketch_get_geometry (the first drawn element is usually 2)."
+                )
             if endpoint:
                 attribute = "StartPoint" if endpoint == "start" else "EndPoint"
                 try:

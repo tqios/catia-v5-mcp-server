@@ -10,6 +10,7 @@ import json
 from typing import Any
 
 from catia_mcp.connection import CATIAConnection
+from catia_mcp.tools.measurement import read_measurable_array
 
 
 class AssemblyTools:
@@ -362,6 +363,21 @@ class AssemblyTools:
             f"'{args['component2']}' ({args['element2']}).{note}"
         )
 
+    def _read_position(self, component: Any) -> list[float]:
+        """The component's 12-value position matrix (3x3 rotation, then x, y, z in mm).
+
+        GetComponents fills a ByRef array, which pywin32 late binding silently
+        leaves at zero (V5-6R2024), so it is run inside CATIA like the SPA
+        measurement arrays. Raises instead of returning zeros: writing a matrix
+        built from zeros back would destroy the component's orientation.
+        """
+        values = read_measurable_array(self.conn.app, component.Position, "GetComponents", 12)
+        if all(abs(value) < 1e-12 for value in values):
+            raise RuntimeError(
+                f"CATIA returned an all-zero position matrix for '{component.Name}'."
+            )
+        return values
+
     def _move_component(self, args: dict[str, Any]) -> str:
         import math
         product = self.conn.get_active_product()
@@ -369,8 +385,7 @@ class AssemblyTools:
 
         # Get the current position matrix (4x3 = 12 values in CATIA)
         position = component.Position
-        matrix = [0.0] * 12
-        position.GetComponents(matrix)
+        matrix = self._read_position(component)
 
         # Apply translation (values 9, 10, 11 are tx, ty, tz)
         matrix[9] += args.get("tx", 0)
@@ -427,22 +442,18 @@ class AssemblyTools:
         components = []
         for i in range(1, products.Count + 1):
             comp = products.Item(i)
-            pos = comp.Position
-            matrix = [0.0] * 12
+            entry = {"index": i, "name": comp.Name, "part_number": comp.PartNumber}
             try:
-                pos.GetComponents(matrix)
-            except Exception:
-                pass
-            components.append({
-                "index": i,
-                "name": comp.Name,
-                "part_number": comp.PartNumber,
-                "position": {
+                matrix = self._read_position(comp)
+                entry["position"] = {
                     "x": round(matrix[9], 3),
                     "y": round(matrix[10], 3),
                     "z": round(matrix[11], 3),
-                },
-            })
+                }
+            except Exception as error:  # noqa: BLE001 -- say so instead of reporting zeros
+                entry["position"] = None
+                entry["position_error"] = str(error)[:160]
+            components.append(entry)
 
         if not components:
             return "No components in the active assembly"
