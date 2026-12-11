@@ -479,8 +479,13 @@ class PartDesignTools:
             {
                 "name": "catia_draft",
                 "description": (
-                    "Add a Draft Angle to faces for mold-release purposes. "
-                    "Tapers faces by a given angle relative to a pulling direction."
+                    "Add a Draft Angle to a face for mold release. The face is tilted by 'angle' "
+                    "about its intersection with the neutral face, relative to the pulling direction. "
+                    "The neutral element must be a FACE of the solid: on V5-6R2024 CATIA rejects "
+                    "an origin plane. Example for a box: face_name = a side face, neutral_face = the "
+                    "bottom face (normal '-z', see catia_list_faces); with the default pulling direction "
+                    "the part gets narrower away from the neutral face. A draft of a degrees on a side "
+                    "face of height h and width w changes the volume by w*h^2/2*tan(a)."
                 ),
                 "inputSchema": {
                     "type": "object",
@@ -493,14 +498,19 @@ class PartDesignTools:
                             "type": "string",
                             "description": "REQUIRED: indexed face to draft ('Face.N' from catia_list_faces)",
                         },
-                        "pulling_direction": {
+                        "neutral_face": {
                             "type": "string",
-                            "description": "Pulling direction plane: 'xy', 'yz', 'zx'",
-                            "enum": ["xy", "yz", "zx"],
-                            "default": "xy",
+                            "description": "REQUIRED: indexed face the draft pivots on ('Face.N'), e.g. the bottom face of the part",
+                        },
+                        "pulling_direction": {
+                            "description": (
+                                "Direction the part is pulled from the mold: '+z', '-x', ... or [x, y, z] "
+                                "(the plane names 'xy', 'yz', 'zx' mean the normal of that plane). "
+                                "Default: from the neutral face into the solid."
+                            ),
                         },
                     },
-                    "required": ["angle"],
+                    "required": ["angle", "face_name", "neutral_face"],
                 },
             },
             {
@@ -1680,26 +1690,28 @@ class PartDesignTools:
 
         angle = args["angle"]
         face_name = args.get("face_name")
+        neutral_name = args.get("neutral_face")
         if not face_name:
             raise ValueError(
                 "catia_draft requires 'face_name' ('Face.N' from "
                 "catia_list_faces): the face to draft."
             )
+        if not neutral_name:
+            raise ValueError(
+                "catia_draft requires 'neutral_face' ('Face.N' from catia_list_faces): the face the "
+                "draft pivots on, for example the bottom face of the part. An origin plane does not "
+                "work as the neutral element on V5-6R2024 (CATIA rejects it)."
+            )
+        direction = self._pulling_direction(args.get("pulling_direction"), neutral_name)
         face_ref = self._topo_reference("Face", self._topo_index(face_name, "Face"))
-
-        plane_key = args.get("pulling_direction", "xy").lower()
-        planes = self.conn.get_origin_elements()
-        neutral = planes.get(plane_key)
-        if not neutral:
-            raise ValueError(f"Unknown pulling direction plane: {plane_key}")
-        neutral_ref = part.CreateReferenceFromObject(neutral)
-
-        # Pulling direction = the selected plane's normal.
-        direction = {"xy": (0, 0, 1), "yz": (1, 0, 0), "zx": (0, 1, 0)}[plane_key]
-        parting_ref = part.CreateReferenceFromName("")
+        neutral_ref = self._topo_reference("Face", self._topo_index(neutral_name, "Face"))
+        parting_ref = part.CreateReferenceFromName("")  # no parting element
 
         # AddNewDraft(iFaceToDraft, iNeutral, iNeutralMode, iParting,
         #             iDirX, iDirY, iDirZ, iMode, iAngle, iMultiselectionMode)
+        # Modes (type library): neutral propagation none = 0; CatDraftMode standard = 0;
+        # multiselection none = 0. Checked on B34: a 5 deg draft of a 40 x 30 side face about the
+        # bottom face changes the volume by exactly 40*30^2/2*tan(5 deg) = 1574.80 mm3.
         draft = sf.AddNewDraft(
             face_ref, neutral_ref, 0, parting_ref,
             direction[0], direction[1], direction[2],
@@ -1708,7 +1720,31 @@ class PartDesignTools:
 
         part.UpdateObject(draft)
         self.conn.refresh_display()
-        return f"Draft created: {angle} deg on {face_name}. Feature: '{draft.Name}'"
+        return (
+            f"Draft created: {angle} deg on {face_name}, neutral face {neutral_name}, pulling "
+            f"direction {[round(value, 4) + 0.0 for value in direction]}. Feature: '{draft.Name}'"
+        )
+
+    def _pulling_direction(self, spec: Any, neutral_name: str) -> list[float]:
+        """The pulling direction as a vector: given, or from the neutral face into the solid."""
+        planes = {"xy": [0.0, 0.0, 1.0], "yz": [1.0, 0.0, 0.0], "zx": [0.0, 1.0, 0.0]}
+        if isinstance(spec, str) and spec.lower() in planes:
+            return planes[spec.lower()]
+        if spec is not None:
+            return topology.parse_direction(spec)[0]
+        part = self.conn.get_active_part()
+        body = self.conn.get_active_part_body()
+        ref = self._topo_reference("Face", self._topo_index(neutral_name, "Face"))
+        app = self.conn.app
+        spa = topology.spa_workbench(part, app)
+        info = topology.describe_face(app, spa, ref, topology.body_center_of_gravity(app, part, body, spa))
+        normal = info.get("normal")
+        if normal is None:
+            raise ValueError(
+                f"{neutral_name} is not planar, so the pulling direction cannot be taken from it: "
+                "pass 'pulling_direction' ('+z', '-x', [x, y, z])."
+            )
+        return [-value for value in normal]  # the outward normal points away from the solid
 
     def _thickness(self, args: dict[str, Any]) -> str:
         self.conn.ensure_connected()
