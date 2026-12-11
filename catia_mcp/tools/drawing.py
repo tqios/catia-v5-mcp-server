@@ -645,25 +645,10 @@ class DraftingTools:
         idx = int(m.group(1))
         part = part_doc.Part
         body = part.Bodies.Item(body_name) if body_name else part.MainBody
-        if body.Shapes.Count == 0:
-            raise RuntimeError("The body has no solid shape to take a face from.")
-        last_shape = body.Shapes.Item(body.Shapes.Count)
-        sel = part_doc.Selection
-        try:
-            sel.Clear()
-            sel.Add(last_shape)
-            sel.Search("Topology.Face,sel")
-            if idx < 1 or idx > sel.Count:
-                raise RuntimeError(
-                    f"{face_name} is out of range: the final shape exposes "
-                    f"{sel.Count} face(s)."
-                )
-            ref = sel.Item(idx).Reference
-        finally:
-            try:
-                sel.Clear()
-            except Exception:
-                pass
+        from catia_mcp import topology
+
+        _, refs = topology.enumerate_refs(part_doc.Selection, body, "Face", [idx])
+        ref = refs[0]
         spa = part_doc.GetWorkbench("SPAWorkbench")
         measurable = spa.GetMeasurable(ref)
         try:

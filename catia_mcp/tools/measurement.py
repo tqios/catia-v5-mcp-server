@@ -250,25 +250,12 @@ class MeasurementTools:
         topo = re.match(r"^(Face|Edge)\.(\d+)$", name)
         try:
             if topo:
+                from catia_mcp import topology
+
                 kind, idx = topo.group(1), int(topo.group(2))
                 body = self.conn.get_active_part_body()
-                if body.Shapes.Count == 0:
-                    raise RuntimeError(
-                        f"Cannot resolve '{name}': the active body has no "
-                        "solid shape to enumerate topology from."
-                    )
-                last_shape = body.Shapes.Item(body.Shapes.Count)
-                sel.Clear()
-                sel.Add(last_shape)
-                sel.Search(f"Topology.{kind},sel")
-                count = sel.Count
-                if idx < 1 or idx > count:
-                    raise RuntimeError(
-                        f"'{name}' is out of range: the final shape exposes "
-                        f"{count} {kind.lower()}(s). Use catia_list_faces / "
-                        "catia_list_edges to enumerate valid indices."
-                    )
-                return sel.Item(idx).Reference
+                _, refs = topology.enumerate_refs(sel, body, kind, [idx])
+                return refs[0]
 
             sel.Clear()
             sel.Search(f"Name={name},all")
@@ -371,33 +358,18 @@ class MeasurementTools:
         self.conn.ensure_connected()
         part = self.conn.get_active_part()
         body = self.conn.get_active_part_body()
-        if body.Shapes.Count == 0:
-            raise RuntimeError("The active body has no solid shape yet.")
-        last_shape = body.Shapes.Item(body.Shapes.Count)
+        from catia_mcp import topology
 
-        sel = self.conn.hso
-        refs = []
-        try:
-            sel.Clear()
-            sel.Add(last_shape)
-            sel.Search("Topology.Vertex,sel")
-            count = sel.Count
-            if count == 0:
-                raise RuntimeError(
-                    "UNSUPPORTED_CAPABILITY: the final shape exposes no "
-                    "vertices (fully curved solid); a bounding box cannot be "
-                    "derived through the V5 automation API."
-                )
-            truncated = count > 200
-            if truncated:
-                count = 200  # cap the sweep; stated in the output below
-            for i in range(1, count + 1):
-                refs.append(sel.Item(i).Reference)
-        finally:
-            try:
-                sel.Clear()
-            except Exception:
-                pass
+        # The vertices of the whole body, not of its last feature: after a hole or a fillet
+        # the last feature alone would give a box around that feature only.
+        count, refs = topology.enumerate_refs(self.conn.hso, body, "Vertex", limit=200)
+        if count == 0:
+            raise RuntimeError(
+                "UNSUPPORTED_CAPABILITY: the final shape exposes no "
+                "vertices (fully curved solid); a bounding box cannot be "
+                "derived through the V5 automation API."
+            )
+        truncated = count > 200  # the sweep is capped at 200; stated in the output below
 
         spa = self._spa_workbench()
         xs, ys, zs = [], [], []

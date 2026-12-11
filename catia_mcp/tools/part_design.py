@@ -12,6 +12,7 @@ import math
 import re
 from typing import Any
 
+from catia_mcp import topology
 from catia_mcp.connection import CATIAConnection, resolve_in_work_body
 
 _BOOLEAN_OPS: dict[str, tuple[str, str]] = {
@@ -563,31 +564,76 @@ class PartDesignTools:
             {
                 "name": "catia_list_edges",
                 "description": (
-                    "List the edges of the final solid shape as indexed names "
-                    "(Edge.N). These indices feed catia_measure_distance; for "
-                    "fillet/chamfer targeting see each tool's own contract."
-                ),
-                "inputSchema": {
-                    "type": "object",
-                    "properties": {},
-                },
-            },
-            {
-                "name": "catia_list_faces",
-                "description": (
-                    "List the faces of a body's final solid shape as indexed "
-                    "names (Face.N) for catia_measure_distance, shell, draft, "
-                    "thickness and face-driven drawing views. Defaults to the "
-                    "main body; pass body_name to enumerate another body "
-                    "(use the same body_name in catia_drawing_add_view)."
+                    "List the edges of the whole body as indexed names (Edge.N) with their "
+                    "geometry: type (line, circle, curve), length_mm, start/mid/end points, "
+                    "and direction (lines) or center/radius/axis (circles), all in mm. "
+                    "The indices feed fillet, chamfer, measure_distance and patterns, but "
+                    "they are positions that change whenever the model changes: choose the "
+                    "edge by geometry with the filters here, then use it at once. Filters: "
+                    "type, direction ('x', '+z', [x,y,z]: lines parallel to it), "
+                    "min_length_mm, max_length_mm, sort_by (length, x, y, z; prefix '-' for "
+                    "descending; x/y/z order by position), limit."
                 ),
                 "inputSchema": {
                     "type": "object",
                     "properties": {
                         "body_name": {
                             "type": "string",
-                            "description": "Body to enumerate (default: the part's main body)",
+                            "description": "Body to enumerate (default: the active body)",
                         },
+                        "describe": {
+                            "type": "boolean",
+                            "description": "Read each edge's geometry (default true). false lists names only, faster on big parts; filters need true.",
+                            "default": True,
+                        },
+                        "type": {"type": "string", "enum": ["line", "circle", "curve"]},
+                        "direction": {
+                            "description": "Keep lines parallel to this axis ('x', 'y', 'z'; with a sign, '+z', to also match the sense) or to [x, y, z]",
+                        },
+                        "min_length_mm": {"type": "number"},
+                        "max_length_mm": {"type": "number"},
+                        "sort_by": {"type": "string", "description": "length, x, y or z; prefix '-' for descending"},
+                        "limit": {"type": "integer", "description": "Keep only the first n after sorting"},
+                    },
+                },
+            },
+            {
+                "name": "catia_list_faces",
+                "description": (
+                    "List the faces of the whole body as indexed names (Face.N) with their "
+                    "geometry: type (plane, round for cylinders/cones/spheres, other), "
+                    "area_mm2, center, outward normal for planes (pointing away from the "
+                    "solid's centre of gravity: exact for convex faces, a heuristic for "
+                    "concave ones), radius_mm for round faces. The indices feed shell, draft, "
+                    "thickness, measure_distance and face-driven drawing views, but they are "
+                    "positions that change whenever the model changes: choose the face by "
+                    "geometry with the filters here, then use it at once. Filters: normal "
+                    "('+z' = facing up, 'z' = up or down, or [x,y,z]), type, min_area_mm2, "
+                    "max_area_mm2, sort_by (area, x, y, z of the center; prefix '-' for "
+                    "descending), limit. 'The top face' is normal '+z', sort_by '-z', limit 1. "
+                    "Defaults to the active body; pass body_name for another body (use the "
+                    "same body_name in catia_drawing_add_view)."
+                ),
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "body_name": {
+                            "type": "string",
+                            "description": "Body to enumerate (default: the active body)",
+                        },
+                        "describe": {
+                            "type": "boolean",
+                            "description": "Read each face's geometry (default true). false lists names only, faster on big parts; filters need true.",
+                            "default": True,
+                        },
+                        "normal": {
+                            "description": "Keep planar faces whose outward normal is within 2 degrees of this: an axis ('+z', '-x'; without a sign either way counts) or [x, y, z]",
+                        },
+                        "type": {"type": "string", "enum": ["plane", "round", "other"]},
+                        "min_area_mm2": {"type": "number"},
+                        "max_area_mm2": {"type": "number"},
+                        "sort_by": {"type": "string", "description": "area, x, y or z (center); prefix '-' for descending"},
+                        "limit": {"type": "integer", "description": "Keep only the first n after sorting"},
                     },
                 },
             },
@@ -735,9 +781,9 @@ class PartDesignTools:
             case "catia_list_features":
                 return self._list_features()
             case "catia_list_faces":
-                return self._list_faces(arguments.get("body_name"))
+                return self._list_topology("Face", arguments)
             case "catia_list_edges":
-                return self._list_edges()
+                return self._list_topology("Edge", arguments)
             case "catia_create_body":
                 return self._create_body(arguments)
             case "catia_set_active_body":
@@ -1011,27 +1057,8 @@ class PartDesignTools:
         catia_list_edges.
         """
         body = self.conn.get_active_part_body()
-        if body.Shapes.Count == 0:
-            raise RuntimeError("The active body has no solid shape yet.")
-        last_shape = body.Shapes.Item(body.Shapes.Count)
-        sel = self.conn.hso
-        try:
-            sel.Clear()
-            sel.Add(last_shape)
-            sel.Search(f"Topology.{kind},sel")
-            count = sel.Count
-            if index < 1 or index > count:
-                raise RuntimeError(
-                    f"{kind}.{index} is out of range: the final shape exposes "
-                    f"{count} {kind.lower()}(s). Use catia_list_faces / "
-                    "catia_list_edges to enumerate valid indices."
-                )
-            return sel.Item(index).Reference
-        finally:
-            try:
-                sel.Clear()
-            except Exception:
-                pass
+        _, refs = topology.enumerate_refs(self.conn.hso, body, kind, [index])
+        return refs[0]
 
     @staticmethod
     def _topo_index(name: str, kind: str) -> int:
@@ -1773,10 +1800,12 @@ class PartDesignTools:
             return "No features in the active body"
         return json.dumps(features, indent=2)
 
-    def _list_faces(self, body_name: str | None = None) -> str:
+    def _list_topology(self, kind: str, args: dict[str, Any]) -> str:
+        """Faces or edges of the whole body, with the geometry to choose them by."""
         self.conn.ensure_connected()
+        part = self.conn.get_active_part()
+        body_name = args.get("body_name")
         if body_name:
-            part = self.conn.get_active_part()
             bodies = part.Bodies
             try:
                 body = bodies.Item(body_name)
@@ -1787,62 +1816,57 @@ class PartDesignTools:
                 )
         else:
             body = self.conn.get_active_part_body()
+        if body.Shapes.Count == 0:
+            return "No solid shape in the active body yet"
 
-        faces = []
-        try:
-            if body.Shapes.Count == 0:
-                return "No solid shape in the active body yet"
-            last_shape = body.Shapes.Item(body.Shapes.Count)
-            sel = self.conn.hso
-            try:
-                sel.Clear()
-                sel.Add(last_shape)
-                sel.Search("Topology.Face,sel")
-                for i in range(1, sel.Count + 1):
-                    faces.append({"index": i, "name": f"Face.{i}"})
-            finally:
+        if kind == "Face":
+            filters = {
+                "normal": args.get("normal"), "type": args.get("type"),
+                "min_area_mm2": args.get("min_area_mm2"), "max_area_mm2": args.get("max_area_mm2"),
+            }
+        else:
+            filters = {
+                "direction": args.get("direction"), "type": args.get("type"),
+                "min_length_mm": args.get("min_length_mm"), "max_length_mm": args.get("max_length_mm"),
+            }
+        wants_query = any(value is not None for value in filters.values()) or bool(
+            args.get("sort_by") or args.get("limit") is not None
+        )
+        describe = args.get("describe", True)
+        if wants_query and not describe:
+            raise ValueError("filters, sort_by and limit need describe=true: they work on the geometry.")
+        # Validate the query before touching CATIA.
+        if filters.get("normal") is not None:
+            topology.parse_direction(filters["normal"])
+        if filters.get("direction") is not None:
+            topology.parse_direction(filters["direction"])
+        topology.select_items([], sort_by=args.get("sort_by"))
+
+        count, refs = topology.enumerate_refs(self.conn.hso, body, kind)
+        if not count:
+            return f"No {kind.lower()}s found on the body"
+        items: list[dict[str, Any]] = [
+            {"index": i, "name": f"{kind}.{i}"} for i in range(1, count + 1)
+        ]
+        if describe:
+            app = self.conn.app
+            spa = topology.spa_workbench(part, app)
+            body_center = topology.body_center_of_gravity(app, part, body, spa) if kind == "Face" else None
+            for item, ref in zip(items, refs):
                 try:
-                    sel.Clear()
-                except Exception:
-                    pass
-        except Exception as e:
-            return f"Could not enumerate faces: {e}"
-
-        if not faces:
-            return "No faces found on the final shape"
-        return json.dumps(faces, indent=2)
-
-    def _list_edges(self) -> str:
-        self.conn.ensure_connected()
-        part = self.conn.get_active_part()
-        body = self.conn.get_active_part_body()
-
-        # Get edges from the last shape
-        last_shape = self._get_last_shape()
-        edges = []
-        try:
-            # Access boundary representation
-            sel = self.conn.hso
-            try:
-                sel.Clear()
-                sel.Add(last_shape)
-                sel.Search("Topology.Edge,sel")
-                for i in range(1, sel.Count + 1):
-                    # Canonical indexed name accepted by catia_measure_distance,
-                    # catia_fillet and catia_chamfer. Raw HSO names are long
-                    # and unusable in searches.
-                    edges.append({"index": i, "name": f"Edge.{i}"})
-            finally:
-                try:
-                    sel.Clear()
-                except Exception:
-                    pass
-        except Exception as e:
-            return f"Could not enumerate edges: {e}. Use CATIA selection to identify edge names."
-
-        if not edges:
-            return "No edges found on the last feature"
-        return json.dumps(edges, indent=2)
+                    if kind == "Face":
+                        item.update(topology.describe_face(app, spa, ref, body_center))
+                    else:
+                        item.update(topology.describe_edge(app, spa, ref))
+                except Exception as error:  # noqa: BLE001 -- keep the name, say what failed
+                    item["describe_error"] = str(error)[:80]
+        if wants_query:
+            items = topology.select_items(
+                items, sort_by=args.get("sort_by"), limit=args.get("limit"), **filters
+            )
+            if not items:
+                return f"No {kind.lower()} of the body's {count} matches the query"
+        return json.dumps(items, indent=2)
 
     # ── Body management & Boolean operations ──────────────────────────
 
