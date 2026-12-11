@@ -24,6 +24,26 @@ _BOOLEAN_OPS: dict[str, tuple[str, str]] = {
 }
 
 
+# What each modeling tool must do to the body's volume. A call that ends in "OK" but leaves the
+# volume untouched is a feature that is in the tree and changes nothing: a pad whose profile lies
+# inside the solid, a mirror of a body that is already symmetric, a hole drilled out of the
+# material. The tools measure before and after and say so. "change" tools may add or remove
+# (a fillet on a concave edge adds material).
+_VOLUME_EXPECTATION: dict[str, str] = {
+    "catia_pad": "add",
+    "catia_shaft": "add",
+    "catia_groove": "remove",
+    "catia_shell": "remove",
+    "catia_split_solid": "remove",
+    "catia_mirror": "change",
+    "catia_fillet": "change",
+    "catia_chamfer": "change",
+    "catia_thickness": "change",
+    "catia_draft": "change",
+}
+_VOLUME_TOLERANCE_MM3 = 1e-3
+
+
 def _boolean_schema(body_desc: str) -> dict[str, Any]:
     """Build the shared JSON schema for Part Design Boolean tools."""
     return {
@@ -742,6 +762,40 @@ class PartDesignTools:
         ]
 
     def execute(self, tool_name: str, arguments: dict[str, Any]) -> str:
+        expectation = _VOLUME_EXPECTATION.get(tool_name)
+        if expectation is None:
+            return self._dispatch(tool_name, arguments)
+        # Measure around the call so that "created" can be checked against what happened.
+        self.conn.ensure_connected()
+        part = self.conn.get_active_part()
+        body = self.conn.get_active_part_body()
+        before = self._body_volume_mm3(part, body)
+        message = self._dispatch(tool_name, arguments)
+        return self._with_volume_effect(message, before, self._body_volume_mm3(part, body), expectation)
+
+    @staticmethod
+    def _with_volume_effect(message: str, before: float | None, after: float | None, expect: str) -> str:
+        """Add the measured volume change to a result, or flag a feature that changed nothing.
+
+        Unknown volumes (no solid yet, measurement unavailable) leave the message alone.
+        """
+        if before is None or after is None:
+            return message
+        delta = after - before
+        if abs(delta) <= max(_VOLUME_TOLERANCE_MM3, abs(before) * 1e-9):
+            return (
+                f"FEATURE_NO_EFFECT: {message} The volume stayed {before:.1f} mm3, so the feature "
+                "is in the tree but changes nothing. Check its inputs, or delete it with "
+                "catia_delete_feature."
+            )
+        note = f" Volume {before:.1f} -> {after:.1f} mm3 ({delta:+.1f})."
+        if expect == "add" and delta < 0:
+            note += " WARNING: this feature should add material but removed some."
+        elif expect == "remove" and delta > 0:
+            note += " WARNING: this feature should remove material but added some."
+        return message + note
+
+    def _dispatch(self, tool_name: str, arguments: dict[str, Any]) -> str:
         if tool_name in _BOOLEAN_OPS:
             method_name, op_label = _BOOLEAN_OPS[tool_name]
             return self._boolean_op(arguments, method_name, op_label)
@@ -1304,13 +1358,10 @@ class PartDesignTools:
         self._safe_update(part, pattern)
         self.conn.refresh_display()
         after = self._body_volume_mm3(part, body)
-        effect = ""
-        if before is not None and after is not None:
-            effect = f" Volume {before:.1f} -> {after:.1f} mm3."
-        return (
+        return self._with_volume_effect(
             f"Rectangular pattern '{pattern.Name}' created: {d1_count}x{d2_count}, "
-            f"spacing {d1_spacing}x{d2_spacing} mm, directions: {directions}."
-            + effect
+            f"spacing {d1_spacing}x{d2_spacing} mm, directions: {directions}.",
+            before, after, "change",
         )
 
     def _mint_axis_reference(self, axis: str, center: list[float]) -> Any:
@@ -1516,13 +1567,11 @@ class PartDesignTools:
 
         self.conn.refresh_display()
         after = self._body_volume_mm3(part, body)
-        effect = ""
-        if before is not None and after is not None:
-            effect = f" Volume {before:.1f} -> {after:.1f} mm3."
-        return (
+        return self._with_volume_effect(
             f"Circular pattern '{pattern.Name}' created: {count} instances, "
             f"{angular_spacing} deg spacing around the {axis.upper()} axis "
-            f"through {center} (rotation axis: {used})." + effect
+            f"through {center} (rotation axis: {used}).",
+            before, after, "change",
         )
 
     def _user_pattern(self, args: dict[str, Any]) -> str:
@@ -1556,12 +1605,10 @@ class PartDesignTools:
         self._safe_update(part, pattern)
         self.conn.refresh_display()
         after = self._body_volume_mm3(part, body)
-        effect = ""
-        if before is not None and after is not None:
-            effect = f" Volume {before:.1f} -> {after:.1f} mm3."
-        return (
+        return self._with_volume_effect(
             f"User pattern '{pattern.Name}' created: {count} instances placed "
-            f"on the points of sketch '{sketch.Name}'." + effect
+            f"on the points of sketch '{sketch.Name}'.",
+            before, after, "change",
         )
 
     def _mirror(self, args: dict[str, Any]) -> str:
@@ -1911,12 +1958,14 @@ class PartDesignTools:
         target_body, reference_body = self._resolve_boolean_bodies(args)
         part.InWorkObject = target_body
 
+        before = self._body_volume_mm3(part, target_body)
         feature = getattr(sf, method_name)(reference_body)
         part.UpdateObject(feature)
         self.conn.refresh_display()
-        return (
+        return self._with_volume_effect(
             f"Boolean {op_label} created: '{feature.Name}' "
-            f"({reference_body.Name} {op_label.lower()} into {target_body.Name})."
+            f"({reference_body.Name} {op_label.lower()} into {target_body.Name}).",
+            before, self._body_volume_mm3(part, target_body), "change",
         )
 
     def _create_body(self, args: dict[str, Any]) -> str:
