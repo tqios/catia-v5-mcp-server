@@ -320,12 +320,24 @@ def run_suite(run: Runner, args: argparse.Namespace) -> None:
     run.step("list_edges + list_faces (final)", list_topology, needs=("pad 40",))
 
     def fillet() -> str:
+        # Edge.1 of the whole body is not necessarily convex (here it is the pocket's bottom
+        # edge, where a fillet ADDS material). Take a 100 mm edge of the TOP face: the pocket
+        # circles touch the bottom face's edges, which would shorten the fillet.
+        candidates = json.loads(run.call("catia_list_edges", type="line", min_length_mm=99))
+        top = [edge for edge in candidates if abs(edge["mid"][2] - 40.0) < 0.01]
+        if not top:
+            raise AssertionError(f"no 100 mm edge on the top face among {len(candidates)} candidates")
+        longest = top[0]
         before = volume_mm3(run)
-        run.call("catia_fillet", radius=2, edge_name=state["edge"])
-        after = volume_mm3(run)
-        if not after < before:
-            raise AssertionError(f"fillet did not remove material: {before:.2f} -> {after:.2f}")
-        return f"{before:.2f} -> {after:.2f} mm3"
+        run.call("catia_fillet", radius=2, edge_name=longest["name"])
+        dropped = before - volume_mm3(run)
+        expected = (1 - math.pi / 4) * 2**2 * longest["length_mm"]  # a convex 90 deg edge
+        if abs(dropped - expected) > 0.5:
+            raise AssertionError(
+                f"fillet on {longest['name']} ({longest['length_mm']} mm) removed {dropped:.2f} mm3, "
+                f"expected {expected:.2f}"
+            )
+        return f"{longest['name']}: removed {dropped:.2f} mm3 (expected {expected:.2f})"
 
     run.step("fillet r2 (volume must drop)", fillet, needs=("list_edges + list_faces (final)",))
 
@@ -530,6 +542,22 @@ def run_extended(run: Runner, part_a: str) -> None:
 
         return (f"{p}: list topology", listing)
 
+    def faces_where(**query: Any) -> list[dict]:
+        return json.loads(call("catia_list_faces", **query))
+
+    def edges_where(**query: Any) -> list[dict]:
+        return json.loads(call("catia_list_edges", **query))
+
+    def top_face(p: str):
+        def pick() -> str:
+            found = faces_where(normal="+z", sort_by="-z", limit=1)[0]
+            if abs(found["center"][2] - 30.0) > 0.01 or abs(found["area_mm2"] - 2400.0) > 0.01:
+                raise AssertionError(f"not the 60x40 top face at z=30: {found}")
+            S[f"{p}:top"] = found["name"]
+            return f"{found['name']} (area {found['area_mm2']}, z {found['center'][2]})"
+
+        return (f"{p}: pick the top face by query", pick)
+
     def box(p: str):
         return [new_part(p)] + profile(
             p, "xy", lambda: call("catia_sketch_centered_rectangle", cx=0, cy=0, width=60, height=40)
@@ -581,16 +609,18 @@ def run_extended(run: Runner, part_a: str) -> None:
     ])
     p = "shell"
     chain(box(p) + [
-        (f"{p}: shell 2 (open one face)", lambda: call(
-            "catia_shell", thickness=2, faces_to_remove=[S[f"{p}:faces"][0]])),
-        (f"{p}: wall volume", lambda: one_of(volume_mm3(run), [15552.0, 17712.0, 16672.0], "shell")),
+        top_face(p),
+        (f"{p}: shell 2 (open the top face)", lambda: call(
+            "catia_shell", thickness=2, faces_to_remove=[S[f"{p}:top"]])),
+        # open top: cavity (60-4) x (40-4) x (30-2) = 56448, walls = 72000 - 56448
+        volume_is(f"{p}: wall volume (15552)", 15552.0),
     ])
     p = "thickness"
     chain(box(p) + [
-        (f"{p}: thickness +2 on one face", lambda: call(
-            "catia_thickness", offset=2, face_name=S[f"{p}:faces"][0])),
-        (f"{p}: volume grows by area x 2", lambda: one_of(
-            volume_mm3(run), [72000 + 2 * area for area in (2400, 1800, 1200)], "thickness")),
+        top_face(p),
+        (f"{p}: thickness +2 on the top face", lambda: call(
+            "catia_thickness", offset=2, face_name=S[f"{p}:top"])),
+        volume_is(f"{p}: volume grows by 2400 x 2", 72000.0 + 2 * 2400),
     ])
     p = "draft"
 
@@ -622,6 +652,76 @@ def run_extended(run: Runner, part_a: str) -> None:
             volume_is(f"{p}: both sides (16000)", 16000.0),
         ]
     )
+
+    # ---- faces and edges of the whole body, chosen by geometry -----------------------------
+    print("\n[extended: topology of the whole body]")
+    p = "topology"
+    hole_volume = math.pi * 3**2 * 10
+
+    def faces_of_whole_body() -> str:
+        found = faces_where()
+        # 6 faces of the box + the hole's wall + the hole's bottom. Listing only the last
+        # feature (the hole) used to return 2.
+        if len(found) != 8:
+            raise AssertionError(f"{len(found)} faces listed, expected 8: {[f['name'] for f in found]}")
+        kinds = sorted(face["type"] for face in found)
+        if kinds != ["plane"] * 7 + ["round"]:
+            raise AssertionError(f"face types {kinds}")
+        return f"8 faces: {kinds.count('plane')} planes, {kinds.count('round')} round"
+
+    def bottom_face_has_the_hole() -> str:
+        found = faces_where(normal="-z", sort_by="z", limit=1)[0]
+        expected = 2400.0 - math.pi * 3**2
+        if abs(found["center"][2]) > 0.01 or abs(found["area_mm2"] - expected) > 0.05:
+            raise AssertionError(f"{found}")
+        return f"{found['name']}: area {found['area_mm2']} (2400 - hole), outward normal {found['normal']}"
+
+    def distance_between_side_faces() -> str:
+        right = faces_where(normal="+x", sort_by="x", limit=1)[0]
+        left = faces_where(normal="-x", sort_by="x", limit=1)[0]
+        text = call("catia_measure_distance", element1=right["name"], element2=left["name"])
+        match = re.search(r"([-\d.]+) mm", text)
+        if not match or abs(float(match.group(1)) - 60.0) > 0.01:
+            raise AssertionError(f"expected 60 mm between {right['name']} and {left['name']}: {text}")
+        return text
+
+    def bounding_box_of_whole_body() -> str:
+        box_info = json.loads(call("catia_get_bounding_box"))["dimensions"]
+        values = (box_info["length_x"], box_info["length_y"], box_info["length_z"])
+        if any(abs(a - b) > 0.01 for a, b in zip(values, (60.0, 40.0, 30.0))):
+            raise AssertionError(f"bounding box {values}, expected 60 x 40 x 30")
+        return f"{values}"
+
+    def chamfer_the_longest_x_edge() -> str:
+        longest = edges_where(type="line", direction="x", sort_by="-length", limit=1)[0]
+        if abs(longest["length_mm"] - 60.0) > 0.01:
+            raise AssertionError(f"{longest}")
+        before = volume_mm3(run)
+        call("catia_chamfer", length=2, angle=45, edge_name=longest["name"])
+        drop = before - volume_mm3(run)
+        if abs(drop - 2 * 60.0) > 0.5:
+            raise AssertionError(f"chamfer removed {drop:.2f} mm3, expected 120 on a 60 mm edge")
+        return f"{longest['name']} ({longest['length_mm']} mm): removed {drop:.2f} mm3"
+
+    def circle_edges_of_the_hole() -> str:
+        circles = edges_where(type="circle")
+        if len(circles) != 2 or any(abs(c["radius_mm"] - 3.0) > 0.01 for c in circles):
+            raise AssertionError(f"{circles}")
+        return "2 circles of radius 3 at z = " + ", ".join(f"{c['center'][2]:g}" for c in circles)
+
+    chain(box(p) + [
+        (f"{p}: hole at (-20,0) on the bottom", lambda: call("catia_create_sketch", plane="xy")),
+        (f"{p}: hole point", lambda: call("catia_sketch_point", x=-20, y=0)),
+        (f"{p}: hole sketch closed", lambda: call("catia_close_sketch")),
+        (f"{p}: hole d6 x 10", lambda: call("catia_hole", diameter=6, depth=10)),
+        volume_is(f"{p}: box minus hole", 72000.0 - hole_volume),
+        (f"{p}: all faces of the whole body", faces_of_whole_body),
+        (f"{p}: bottom face by query", bottom_face_has_the_hole),
+        (f"{p}: circle edges of the hole", circle_edges_of_the_hole),
+        (f"{p}: bounding box after the hole", bounding_box_of_whole_body),
+        (f"{p}: distance between the +x and -x faces", distance_between_side_faces),
+        (f"{p}: chamfer the longest x edge", chamfer_the_longest_x_edge),
+    ])
 
     # ---- revolution -----------------------------------------------------------------------
     print("\n[extended: shaft, groove]")
