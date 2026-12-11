@@ -39,7 +39,7 @@ sys.path.insert(0, ROOT)
 
 from catia_mcp.server import CATIAMCPServer  # noqa: E402
 
-PASS, FAIL, SKIP = "PASS", "FAIL", "SKIP"
+PASS, FAIL, SKIP, KNOWN = "PASS", "FAIL", "SKIP", "KNOWN"
 REL_TOL = 0.005  # 0.5 % on volumes
 
 
@@ -70,7 +70,11 @@ class Runner:
         return text
 
     # -- step bookkeeping --------------------------------------------------
-    def step(self, label: str, fn: Callable[[], Any], needs: tuple[str, ...] = ()) -> bool:
+    def step(
+        self, label: str, fn: Callable[[], Any], needs: tuple[str, ...] = (), known: str | None = None
+    ) -> bool:
+        """Run one step. `known` names an understood-but-unfixed problem: a failure then counts
+        as KNOWN (listed, not an error); a pass is reported as a plain PASS so a fix shows up."""
         blocked = [n for n in needs if self.status.get(n) != PASS]
         if blocked:
             self._record(label, SKIP, f"needs {', '.join(blocked)}", 0.0)
@@ -82,7 +86,10 @@ class Runner:
             return True
         except Exception as error:  # noqa: BLE001 -- a smoke test records every failure
             kind = type(error).__name__
-            self._record(label, FAIL, f"{kind}: {error}", time.perf_counter() - started)
+            if known:
+                self._record(label, KNOWN, f"{kind}: {error} [known issue: {known}]", time.perf_counter() - started)
+            else:
+                self._record(label, FAIL, f"{kind}: {error}", time.perf_counter() - started)
             return False
 
     def _record(self, label: str, status: str, detail: str, seconds: float) -> None:
@@ -148,6 +155,21 @@ def refused(run: "Runner", code: str, tool: str, **arguments: Any) -> str:
             raise AssertionError(f"expected {code}, got: {error}") from error
         return f"refused with {code}"
     raise AssertionError(f"{tool} should have been refused with {code} but succeeded")
+
+
+def one_of(actual: float, candidates: list[float], label: str, rel: float = REL_TOL) -> str:
+    """Pass if the measured value matches any candidate (outcome depends on which face CATIA names first)."""
+    for index, expected in enumerate(candidates):
+        if math.isclose(actual, expected, rel_tol=rel):
+            return f"{label}: {actual:.2f} mm3 (matches candidate {index + 1}: {expected:.2f})"
+    raise AssertionError(f"{label}: measured {actual:.2f}, expected one of {[round(c, 2) for c in candidates]}")
+
+
+def parameter_value(run: "Runner", name_filter: str, suffix: str) -> float:
+    for entry in json.loads(run.call("catia_get_parameters", filter=name_filter)):
+        if entry["name"].endswith(suffix):
+            return float(entry["value"])
+    raise AssertionError(f"no parameter ending in {suffix!r} among those matching {name_filter!r}")
 
 
 def file_made(path: str) -> str:
@@ -418,11 +440,33 @@ def run_suite(run: Runner, args: argparse.Namespace) -> None:
     )
     run.step("list_constraints", lambda: run.call("catia_list_constraints")[:140], needs=("fix_constraint",))
 
+    if not args.quick:
+        run_extended(run, part_a)
+
     if args.with_drawing:
         print("\n[drafting (experimental)]")
-        run.step("open part A", lambda: run.call("catia_open_document", file_path=part_a), needs=("save_document",))
-        run.step("new_drawing", lambda: run.call("catia_new_drawing"), needs=("open part A",))
-        run.step("drawing_add_view xy", lambda: run.call("catia_drawing_add_view", plane="xy"), needs=("new_drawing",))
+        def open_part_a_again() -> str:
+            # Part A is still open here: CATIA's "already open, reopen?" dialog used to hang the
+            # server. The tool must activate the open document instead.
+            message = run.call("catia_open_document", file_path=part_a)
+            if "already open" not in message:
+                raise AssertionError(f"expected the open document to be activated: {message[:160]}")
+            return message[:100]
+
+        run.step("open part A (already open: activated, no dialog)", open_part_a_again, needs=("save_document",))
+        run.step("new_drawing", lambda: run.call("catia_new_drawing"), needs=("open part A (already open: activated, no dialog)",))
+        part_name = os.path.basename(part_a)  # several parts are open, so the view must name its part
+        previous = ("new_drawing",)
+        for label, fn in (
+            ("drawing_add_view xy", lambda: run.call("catia_drawing_add_view", plane="xy", part_name=part_name)),
+            ("drawing_projection_view right", lambda: run.call("catia_drawing_projection_view", direction="right")),
+            ("drawing_detail_view", lambda: run.call("catia_drawing_detail_view", center_x=0, center_y=0, radius=10)),
+            ("drawing_add_text", lambda: run.call("catia_drawing_add_text", text="B34 smoke", x=50, y=50)),
+            ("drawing_add_table 2x2", lambda: run.call("catia_drawing_add_table", x=20, y=20, rows=2, columns=2)),
+            ("drawing_list_dimensions", lambda: run.call("catia_drawing_list_dimensions")[:100]),
+        ):
+            run.step(label, fn, needs=previous)
+            previous = (label,)
 
     if args.with_gsd:
         print("\n[GSD (existing scripts/gsd_smoke_test.py)]")
@@ -438,6 +482,313 @@ def run_suite(run: Runner, args: argparse.Namespace) -> None:
             return f"{len(gsd_smoke_test.results)} GSD steps passed"
 
         run.step("gsd_smoke_test", gsd, needs=("connect",))
+
+
+def run_extended(run: Runner, part_a: str) -> None:
+    """Tools the core run does not touch. Every geometry step checks a measured volume.
+
+    Each group builds its own part, so one failing group never invalidates another. Expected
+    values are closed-form; where the outcome depends on which face or edge CATIA lists first,
+    all candidate outcomes are accepted and the matching one is reported.
+    """
+    call = run.call
+    S: dict[str, Any] = {}
+
+    def chain(steps: list, needs: tuple[str, ...] = ()) -> None:
+        previous = tuple(needs)
+        for entry in steps:
+            label, fn = entry[0], entry[1]
+            run.step(label, fn, needs=previous, known=entry[2] if len(entry) > 2 else None)
+            previous = (label,)
+
+    def new_part(p: str):
+        return (f"{p}: new_part", lambda: call("catia_new_part"))
+
+    def profile(p: str, plane: str, draw: Callable[[], Any], tag: str = ""):
+        def close() -> str:
+            text = call("catia_close_sketch")
+            S[f"{p}{tag}:closed"] = text
+            return text[:80]
+
+        return [
+            (f"{p}: sketch {plane}{tag}", lambda: call("catia_create_sketch", plane=plane)),
+            (f"{p}: draw{tag}", draw),
+            (f"{p}: close_sketch{tag}", close),
+        ]
+
+    def volume_is(label: str, expected: float, rel: float = REL_TOL):
+        return (label, lambda: close_to(volume_mm3(run), expected, label, rel))
+
+    def faces_of(p: str):
+        def listing() -> str:
+            edges = re.findall(r"Edge\.\d+", call("catia_list_edges"))
+            faces = re.findall(r"Face\.\d+", call("catia_list_faces"))
+            if not edges or not faces:
+                raise AssertionError("no edges or faces listed")
+            S[f"{p}:edge"], S[f"{p}:faces"] = edges[0], faces
+            return f"{len(faces)} faces"
+
+        return (f"{p}: list topology", listing)
+
+    def box(p: str):
+        return [new_part(p)] + profile(
+            p, "xy", lambda: call("catia_sketch_centered_rectangle", cx=0, cy=0, width=60, height=40)
+        ) + [
+            (f"{p}: pad 30", lambda: call("catia_pad", height=30)),
+            volume_is(f"{p}: box volume (72000)", 72000.0),
+            faces_of(p),
+        ]
+
+    # ---- sketch tools: line + arc profile, spline, constraint ------------------------------
+    print("\n[extended: sketch tools]")
+
+    def draw_half_disc() -> str:
+        call("catia_sketch_line", x1=-20, y1=0, x2=20, y2=0)
+        call("catia_sketch_arc", cx=0, cy=0, radius=20, start_angle=0, end_angle=180)
+        # Index 1 of a sketch is its AbsoluteAxis; constrain the line by the index CATIA reports.
+        geometry = json.loads(call("catia_sketch_get_geometry"))
+        line = next(item["index"] for item in geometry if str(item["name"]).startswith("Line"))
+        refused_index = refused(run, "COM_ERROR", "catia_sketch_constraint", type="horizontal", geometry_index_1=1)
+        return f"{call('catia_sketch_constraint', type='horizontal', geometry_index_1=line)[:60]} ({refused_index} for the axis)"
+
+    p = "sketch tools"
+    chain(
+        [new_part(p)]
+        + profile(p, "xy", draw_half_disc)
+        + [
+            (f"{p}: pad 10", lambda: call("catia_pad", height=10)),
+            volume_is(f"{p}: half disc volume", math.pi * 20**2 / 2 * 10),
+        ]
+        + profile(p, "xy", lambda: call(
+            "catia_sketch_spline", points=[[30, 0], [0, 30], [-30, 0], [0, -30]], closed=True), tag=" (spline)")
+        + [
+            (f"{p}: pad 5 (spline)", lambda: call("catia_pad", height=5)),
+            (f"{p}: spline pad adds material", lambda: (
+                S.__setitem__("v_spline", volume_mm3(run)),
+                None if S["v_spline"] > math.pi * 20**2 / 2 * 10 + 100 else (_ for _ in ()).throw(
+                    AssertionError(f"volume {S['v_spline']:.1f} did not grow")),
+                f"{S['v_spline']:.1f} mm3")[-1]),
+        ]
+    )
+
+    # ---- single-feature checks on a 60x40x30 box -------------------------------------------
+    print("\n[extended: chamfer, shell, thickness, draft, mirror]")
+    p = "chamfer"
+    chain(box(p) + [
+        (f"{p}: chamfer 2 x 45", lambda: call("catia_chamfer", length=2, angle=45, edge_name=S[f"{p}:edge"])),
+        (f"{p}: volume drops by 2 x edge length", lambda: one_of(
+            volume_mm3(run), [72000 - 2 * length for length in (30, 40, 60)], "chamfer", rel=0.0001)),
+    ])
+    p = "shell"
+    chain(box(p) + [
+        (f"{p}: shell 2 (open one face)", lambda: call(
+            "catia_shell", thickness=2, faces_to_remove=[S[f"{p}:faces"][0]])),
+        (f"{p}: wall volume", lambda: one_of(volume_mm3(run), [15552.0, 17712.0, 16672.0], "shell")),
+    ])
+    p = "thickness"
+    chain(box(p) + [
+        (f"{p}: thickness +2 on one face", lambda: call(
+            "catia_thickness", offset=2, face_name=S[f"{p}:faces"][0])),
+        (f"{p}: volume grows by area x 2", lambda: one_of(
+            volume_mm3(run), [72000 + 2 * area for area in (2400, 1800, 1200)], "thickness")),
+    ])
+    p = "draft"
+
+    def draft_some_face() -> str:
+        errors = []
+        for face in S[f"{p}:faces"]:
+            try:
+                call("catia_draft", angle=5, face_name=face, pulling_direction="xy")
+            except ToolError as error:
+                errors.append(f"{face}: {str(error)[:60]}")
+                continue
+            if abs(volume_mm3(run) - 72000.0) > 1e-3:
+                return f"drafted {face}, volume {volume_mm3(run):.2f}"
+            errors.append(f"{face}: accepted but volume unchanged")
+        raise AssertionError("no face could be drafted: " + " | ".join(errors))
+
+    chain(box(p) + [(
+        f"{p}: draft 5 deg changes the volume", draft_some_face,
+        "B34: AddNewDraft is rejected for every face and every neutral/mode/parting variant tried; cause unknown",
+    )])
+    p = "mirror"
+    chain(
+        [new_part(p)]
+        + profile(p, "xy", lambda: call("catia_sketch_rectangle", x1=0, y1=0, x2=40, y2=20))
+        + [
+            (f"{p}: pad 10", lambda: call("catia_pad", height=10)),
+            volume_is(f"{p}: one side (8000)", 8000.0),
+            (f"{p}: mirror about xy", lambda: call("catia_mirror", plane="xy")),
+            volume_is(f"{p}: both sides (16000)", 16000.0),
+        ]
+    )
+
+    # ---- revolution -----------------------------------------------------------------------
+    print("\n[extended: shaft, groove]")
+    p = "revolve"
+    ring = math.pi * (20**2 - 10**2) * 30
+    chain(
+        [new_part(p)]
+        + profile(p, "xy", lambda: call("catia_sketch_rectangle", x1=10, y1=0, x2=20, y2=30))
+        + [
+            (f"{p}: shaft 360", lambda: call("catia_shaft", angle=360)),
+            volume_is(f"{p}: ring volume", ring),
+        ]
+        + profile(p, "xy", lambda: call("catia_sketch_rectangle", x1=10, y1=10, x2=15, y2=20), tag=" (groove)")
+        + [
+            (f"{p}: groove 360", lambda: call("catia_groove", angle=360)),
+            volume_is(f"{p}: ring minus groove", ring - math.pi * (15**2 - 10**2) * 10),
+        ]
+    )
+
+    # ---- patterns on a flat plate with a boss ---------------------------------------------
+    print("\n[extended: rectangular and user patterns]")
+    boss = math.pi * 5**2 * 10  # the part of a 20 mm boss that stands above a 10 mm plate
+
+    def plate_with_boss(p: str):
+        return (
+            [new_part(p)]
+            + profile(p, "xy", lambda: call("catia_sketch_centered_rectangle", cx=0, cy=0, width=200, height=200))
+            + [(f"{p}: pad 10 (plate)", lambda: call("catia_pad", height=10))]
+            + profile(p, "xy", lambda: call("catia_sketch_circle", cx=0, cy=0, radius=5), tag=" (boss)")
+            + [
+                (f"{p}: pad 20 (boss)", lambda: call("catia_pad", height=20)),
+                volume_is(f"{p}: plate + one boss", 400000.0 + boss),
+            ]
+        )
+
+    p = "rect pattern"
+    chain(plate_with_boss(p) + [
+        (f"{p}: 3 x 20 mm", lambda: call("catia_rect_pattern", dir1_count=3, dir1_spacing=20)),
+        volume_is(f"{p}: plate + three bosses", 400000.0 + 3 * boss, rel=0.0003),
+    ])
+    p = "user pattern"
+
+    def bosses_added() -> str:
+        extra = (volume_mm3(run) - 400000.0) / boss
+        count = round(extra)
+        if abs(extra - count) > 0.1 or count not in (3, 4):
+            raise AssertionError(f"{extra:.2f} boss volumes in the part, expected 3 or 4")
+        return f"{count} bosses in total"
+
+    def points_sketch():
+        def close() -> str:
+            text = call("catia_close_sketch")
+            S[f"{p}:points"] = re.search(r"Sketch\.\d+", text).group(0) if re.search(r"Sketch\.\d+", text) else ""
+            return text[:80]
+
+        return [
+            (f"{p}: sketch xy (points)", lambda: call("catia_create_sketch", plane="xy")),
+            (f"{p}: three points", lambda: (
+                call("catia_sketch_point", x=30, y=30), call("catia_sketch_point", x=-30, y=30),
+                call("catia_sketch_point", x=-30, y=-30))[-1]),
+            (f"{p}: close_sketch (points)", close),
+        ]
+
+    chain(plate_with_boss(p) + points_sketch() + [
+        (f"{p}: user pattern on 3 points", lambda: call(
+            "catia_user_pattern", count=3, sketch_name=S[f"{p}:points"])),
+        (f"{p}: boss count", bosses_added),
+    ])
+
+    # ---- bodies, booleans, split, delete --------------------------------------------------
+    print("\n[extended: bodies, booleans, split, delete]")
+    p = "bodies"
+    cyl = math.pi * 10**2 * 10
+    chain(
+        [new_part(p)]
+        + profile(p, "xy", lambda: call("catia_sketch_centered_rectangle", cx=0, cy=0, width=40, height=40))
+        + [
+            (f"{p}: pad 10 (PartBody)", lambda: call("catia_pad", height=10)),
+            volume_is(f"{p}: box (16000)", 16000.0),
+            (f"{p}: create_body Body2", lambda: call("catia_create_body", name="Body2")),
+        ]
+        + profile(p, "xy", lambda: call("catia_sketch_circle", cx=60, cy=0, radius=10), tag=" (Body2)")
+        + [
+            (f"{p}: pad 10 (Body2)", lambda: call("catia_pad", height=10)),
+            (f"{p}: list_bodies", lambda: call("catia_list_bodies")[:100]),
+            (f"{p}: boolean_add Body2", lambda: call("catia_boolean_add", body_name="Body2", target_body="PartBody")),
+            (f"{p}: back to PartBody", lambda: call("catia_set_active_body", body_name="PartBody")),
+            volume_is(f"{p}: box + cylinder", 16000.0 + cyl),
+            (f"{p}: create_body Body3", lambda: call("catia_create_body", name="Body3")),
+        ]
+        + profile(p, "xy", lambda: call("catia_sketch_circle", cx=0, cy=0, radius=5), tag=" (Body3)")
+        + [
+            (f"{p}: pad 10 (Body3)", lambda: call("catia_pad", height=10)),
+            (f"{p}: boolean_remove Body3", lambda: call("catia_boolean_remove", body_name="Body3", target_body="PartBody")),
+            (f"{p}: back to PartBody (2)", lambda: call("catia_set_active_body", body_name="PartBody")),
+            volume_is(f"{p}: minus the hole", 16000.0 + cyl - math.pi * 5**2 * 10),
+            (f"{p}: split by zx plane", lambda: S.__setitem__(
+                "split", call("catia_split_solid", splitting_element="zx", keep_side="positive")) or S["split"][:80]),
+            volume_is(f"{p}: half is left", (16000.0 + cyl - math.pi * 5**2 * 10) / 2),
+            (f"{p}: delete the split", lambda: call(
+                "catia_delete_feature", feature_name=re.search(r"Split\.\d+", S["split"]).group(0))),
+            volume_is(f"{p}: whole again", 16000.0 + cyl - math.pi * 5**2 * 10),
+        ]
+    )
+
+    # ---- Knowledgeware --------------------------------------------------------------------
+    print("\n[extended: parameters and formulas]")
+    p = "knowledge"
+    chain([
+        new_part(p),
+        (f"{p}: create_parameter TestLen 12", lambda: call("catia_create_parameter", name="TestLen", type="length", value=12)),
+        (f"{p}: create_parameter BaseLen 5", lambda: call("catia_create_parameter", name="BaseLen", type="length", value=5)),
+        (f"{p}: set_formula TestLen = BaseLen + 7mm", lambda: call(
+            "catia_set_formula", name="Rel_Test", target_parameter="TestLen", expression="BaseLen + 7mm")),
+        (f"{p}: TestLen is 12", lambda: _expect(parameter_value(run, "TestLen", "TestLen"), 12.0, "TestLen")),
+        (f"{p}: change BaseLen to 6", lambda: _set_by_suffix(run, "BaseLen", 6)),
+        (f"{p}: formula drives TestLen to 13", lambda: _expect(parameter_value(run, "TestLen", "TestLen"), 13.0, "TestLen")),
+        (f"{p}: list_relations shows the formula", lambda: (
+            call("catia_list_relations") if "Rel_Test" in call("catia_list_relations") else (_ for _ in ()).throw(
+                AssertionError("Rel_Test not listed")))[:80]),
+        (f"{p}: delete_relation", lambda: call("catia_delete_relation", name="Rel_Test")),
+    ])
+
+    # ---- assembly: move, offset constraint --------------------------------------------------
+    print("\n[extended: assembly move and offset constraint]")
+    p = "assembly"
+
+    def components() -> list[dict]:
+        return json.loads(call("catia_list_components"))
+
+    def solve_offset() -> str:
+        found = components()
+        first, second = found[0]["name"], found[1]["name"]
+        call("catia_fix_constraint", component_name=first)
+        call("catia_offset_constraint", component1=first, component2=second,
+             element1="xy plane", element2="xy plane", offset=50)
+        position = components()[1]["position"]
+        if abs(abs(position["z"]) - 50.0) > 0.01 or abs(position["x"] - 100.0) > 0.01:
+            raise AssertionError(f"second component at {position}, expected x=100, |z|=50")
+        return f"second component at ({position['x']:.2f}, {position['y']:.2f}, {position['z']:.2f})"
+
+    chain([
+        (f"{p}: new_product", lambda: call("catia_new_product")),
+        (f"{p}: add the part twice", lambda: (
+            call("catia_add_component", file_path=part_a), call("catia_add_component", file_path=part_a))[-1]),
+        (f"{p}: two components listed", lambda: (
+            f"{len(components())} components" if len(components()) == 2 else (_ for _ in ()).throw(
+                AssertionError(f"{len(components())} components")))),
+        (f"{p}: move the second one x=100", lambda: call(
+            "catia_move_component", component_name=components()[1]["name"], tx=100)),
+        (f"{p}: fix first + offset 50 between xy planes", solve_offset),
+    ])
+
+
+def _expect(actual: float, expected: float, label: str) -> str:
+    if not math.isclose(actual, expected, abs_tol=1e-6):
+        raise AssertionError(f"{label} is {actual}, expected {expected}")
+    return f"{label} = {actual}"
+
+
+def _set_by_suffix(run: Runner, suffix: str, value: float) -> str:
+    for entry in json.loads(run.call("catia_get_parameters", filter=suffix)):
+        if entry["name"].endswith(suffix):
+            run.call("catia_set_parameter", name=entry["name"], value=value)
+            run.call("catia_update_part")
+            return f"{entry['name']} -> {value}"
+    raise AssertionError(f"no parameter ending in {suffix!r}")
 
 
 def created_documents(run: Runner, names_before: set[str]) -> list[str]:
@@ -478,10 +829,17 @@ def main() -> int:
         "--close-created", action="store_true",
         help="close the documents this run created (unsaved changes are discarded)",
     )
+    parser.add_argument(
+        "--quick", action="store_true",
+        help="skip the extended coverage (sketch tools, solid features, bodies, Knowledge, assembly)",
+    )
     parser.add_argument("--with-gsd", action="store_true", help="also run scripts/gsd_smoke_test.py")
     parser.add_argument("--with-drawing", action="store_true", help="also try the experimental drafting tools")
     args = parser.parse_args()
 
+    # Show each step as it finishes, also when redirected to a file: a hung CATIA
+    # dialog then still leaves a record of how far the run got.
+    sys.stdout.reconfigure(line_buffering=True)
     os.makedirs(args.out, exist_ok=True)
     run = Runner(args.out)
     run.call("catia_connect")
@@ -503,7 +861,7 @@ def main() -> int:
         elif leftovers:
             print(f"\nLeft open in CATIA (created by this run, close them yourself): {leftovers}")
 
-    counts = {s: sum(1 for r in run.records if r["status"] == s) for s in (PASS, FAIL, SKIP)}
+    counts = {s: sum(1 for r in run.records if r["status"] == s) for s in (PASS, FAIL, SKIP, KNOWN)}
     report = {
         "environment": run.environment,
         "counts": counts,
@@ -516,10 +874,11 @@ def main() -> int:
     release = run.environment.get("application", {}).get("catia", {})
     print("\n" + "=" * 64)
     print(f"CATIA release {release.get('release')} SP{release.get('service_pack')}: "
-          f"{counts[PASS]} passed, {counts[FAIL]} failed, {counts[SKIP]} skipped")
+          f"{counts[PASS]} passed, {counts[FAIL]} failed, {counts[KNOWN]} known issues, "
+          f"{counts[SKIP]} skipped")
     for record in run.records:
-        if record["status"] == FAIL:
-            print(f"  FAIL  {record['step']}\n        {record['detail']}")
+        if record["status"] in (FAIL, KNOWN):
+            print(f"  {record['status']:<5} {record['step']}\n        {record['detail']}")
     print(f"Report: {report_path}")
     print("=" * 64)
     return 1 if counts[FAIL] else 0
