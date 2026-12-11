@@ -623,24 +623,28 @@ def run_extended(run: Runner, part_a: str) -> None:
         volume_is(f"{p}: volume grows by 2400 x 2", 72000.0 + 2 * 2400),
     ])
     p = "draft"
+    # A draft of a degrees on a side face of width w and height h, pivoting on the bottom face,
+    # changes the volume by w * h^2 / 2 * tan(a): here the 40 x 30 face at +x, 5 degrees.
+    draft_change = 40 * 30**2 / 2 * math.tan(math.radians(5))
 
-    def draft_some_face() -> str:
-        errors = []
-        for face in S[f"{p}:faces"]:
-            try:
-                call("catia_draft", angle=5, face_name=face, pulling_direction="xy")
-            except ToolError as error:
-                errors.append(f"{face}: {str(error)[:60]}")
-                continue
-            if abs(volume_mm3(run) - 72000.0) > 1e-3:
-                return f"drafted {face}, volume {volume_mm3(run):.2f}"
-            errors.append(f"{face}: accepted but volume unchanged")
-        raise AssertionError("no face could be drafted: " + " | ".join(errors))
+    def draft_side(direction: str | None = None):
+        def run_draft() -> str:
+            side = faces_where(normal="+x", sort_by="x", limit=1)[0]
+            bottom = faces_where(normal="-z", sort_by="z", limit=1)[0]
+            extra = {"pulling_direction": direction} if direction else {}
+            return call("catia_draft", angle=5, face_name=side["name"], neutral_face=bottom["name"], **extra)[:120]
 
-    chain(box(p) + [(
-        f"{p}: draft 5 deg changes the volume", draft_some_face,
-        "B34: AddNewDraft is rejected for every face and every neutral/mode/parting variant tried; cause unknown",
-    )])
+        return run_draft
+
+    chain(box(p) + [
+        (f"{p}: draft the +x face 5 deg about the bottom face", draft_side()),
+        volume_is(f"{p}: part narrows away from the bottom", 72000.0 - draft_change),
+    ])
+    p = "draft (pull -z)"
+    chain(box(p) + [
+        (f"{p}: same draft, pulled along -z", draft_side("-z")),
+        volume_is(f"{p}: part widens away from the bottom", 72000.0 + draft_change),
+    ])
     p = "mirror"
     chain(
         [new_part(p)]
