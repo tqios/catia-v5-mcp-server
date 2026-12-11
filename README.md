@@ -54,7 +54,7 @@ This MCP server exposes **111 tools** that let an AI agent:
   binding and SPA measurement rejects 2D sketch elements.
 - **V5-6 2020**: full tool surface in active use by contributors.
 - **V5-6R2024 (B34 SP4)**: the [live smoke test](#live-smoke-test) passes every
-  step (266 with `--with-drawing`) except one known issue. Running it on this
+  step (279 with `--with-drawing`) except one known issue. Running it on this
   release found problems that are fixed here: circular patterns (the axis minted
   in a donor document is rejected on B34, so the axis is now built inside the
   part), holes that drilled out of the material and still reported success,
@@ -497,7 +497,7 @@ set `CATIA_MCP_Sketch_Planes`, reused when the same offset is asked for again.
 |------|-------------|
 | `catia_measure_distance` | Measure distance between elements |
 | `catia_get_inertia` | Volume, area, mass, center of gravity |
-| `catia_get_bounding_box` | Bounding box from a vertex sweep of the final shape |
+| `catia_get_bounding_box` | Bounding box of the whole body from its vertices plus the exact extent of its circular edges (round bosses, holes, cylinders); free-form faces may still extend past it |
 | `catia_get_parameters` | List all parameters |
 | `catia_set_parameter` | Modify a parameter value |
 | `catia_update_part` | Force rebuild |
@@ -612,10 +612,16 @@ The two dialogs behind most freezes no longer open: "overwrite this file?" and
 | `UNSUPPORTED_CAPABILITY` | A CATIA automation method did not resolve (see the `gen_py` cache entry below) | unknown |
 | `COM_ERROR` | CATIA rejected the call | `false` if it failed while connecting, otherwise unknown: inspect the model |
 
-A tool can also succeed as a call and still report that it did nothing: a pocket
-or hole whose text starts with `FEATURE_NO_EFFECT` was created in the tree but
-removed no material (the volume is measured before and after). Treat that as a
-failure and delete the feature.
+A tool can also succeed as a call and still report that it did nothing. Every
+modeling tool (pad, pocket, shaft, groove, hole, fillet, chamfer, shell, thickness,
+draft, mirror, split, the three patterns and the Booleans) measures the body's volume
+before and after and appends it: `Volume 72000.0 -> 72392.7 mm3 (+392.7)`. A result
+that starts with `FEATURE_NO_EFFECT` means the feature is in the tree but the volume
+did not change (a pad whose profile lies inside the solid, a mirror of a body that is
+already symmetric, a hole drilled out of the material). Treat that as a failure and
+delete the feature. A pad that removes material, or a groove that adds it, carries a
+`WARNING`. When the volume cannot be measured (the first feature of a part) the result
+is left as it was.
 
 ### "AttributeError" on methods that should exist (AddNewPad, etc.)
 A stale pywin32 COM cache is the most common cause, confirmed in the field:
