@@ -55,7 +55,7 @@ This MCP server exposes **113 tools** that let an AI agent:
   binding and SPA measurement rejects 2D sketch elements.
 - **V5-6 2020**: full tool surface in active use by contributors.
 - **V5-6R2024 (B34 SP4)**: the [live smoke test](#live-smoke-test) passes every
-  step (330 with `--with-drawing`), with no known issues. Running it on this
+  step (343 with `--with-drawing --with-gsd`), with no known issues. Running it on this
   release found problems that are fixed here: circular patterns (the axis minted
   in a donor document is rejected on B34, so the axis is now built inside the
   part), holes that drilled out of the material and still reported success,
@@ -436,6 +436,21 @@ heuristic for concave ones). Edges report `type` (`line`, `circle`, `curve`),
 `describe=false` lists names only, which is faster on large parts. Units and
 behaviour were measured on V5-6R2024 (B34 SP4).
 
+### Geometrical sets in real parts
+
+A real body-panel flange part has 145 geometrical sets (nested), 588 elements, and 144 element
+names used more than once. The GSD tools were built for tidy parts, so they changed:
+
+- `catia_gsd_list_elements` gives every set a `path` (`Parent/Child`) and reports `duplicate_names`.
+  Add `describe=true` for each element's kind and size (about 7 ms an element), and narrow a large part
+  with `geoset`, `name`, `kind` or `limit`.
+- A name that exists in several places resolves to the element in the **active** set; otherwise the call
+  fails and lists the places instead of silently taking the first. Write `path::name` to pick one
+  (`Outer/Inner::P`).
+- With no active set, a part with several sets refuses to create elements (they used to land in the first
+  set, on that part `#Final Shape`). Choose with `catia_gsd_set_active_geoset`; `catia_gsd_create_geoset`
+  takes a `parent` to build nested sets.
+
 ### Large and multi-body parts
 
 Checked by opening a real body-panel flange part read-only (V5-6R2024 B34 SP4: 3 bodies, 5
@@ -486,9 +501,9 @@ set `CATIA_MCP_Sketch_Planes`, reused when the same offset is asked for again.
 ### Generative Shape Design Tools (24)
 | Tool | Description |
 |------|-------------|
-| `catia_gsd_create_geoset` | Create a Geometrical Set and make it active |
-| `catia_gsd_set_active_geoset` | Select the target Geometrical Set |
-| `catia_gsd_list_elements` | List geosets, wireframe/surface elements, sketches |
+| `catia_gsd_create_geoset` | Create a Geometrical Set (at the top level or inside `parent`) and make it active |
+| `catia_gsd_set_active_geoset` | Select the target Geometrical Set by name or path; without an active set a part with several sets refuses to create elements |
+| `catia_gsd_list_elements` | List geosets with their `path`, elements and sketches; flags repeated names; `describe` gives each element's kind (surface, curve, plane, point), size and update state; filters `geoset`, `name`, `kind`, `limit`, `skip_empty` |
 | `catia_gsd_point` | 3D point at (x, y, z) |
 | `catia_gsd_line` | 3D line between two points |
 | `catia_gsd_plane_offset` | Plane offset from a reference plane |
