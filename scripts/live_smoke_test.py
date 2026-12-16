@@ -867,6 +867,55 @@ def run_extended(run: Runner, part_a: str) -> None:
             loops=[{"shape": "circle", "radius": 0}])),
     ])
 
+    # ---- geometrical sets as a real part has them: nested, with repeated names ---------------
+    print("\n[extended: nested sets and repeated names]")
+    p = "gsd sets"
+
+    def listing(**query: Any) -> dict:
+        return json.loads(call("catia_gsd_list_elements", **query))
+
+    def expect_text(label: str, fn: Callable[[], str], *needles: str) -> str:
+        try:
+            text = fn()
+        except ToolError as error:
+            text = str(error)
+        missing = [needle for needle in needles if needle not in text]
+        if missing:
+            raise AssertionError(f"{label}: {text[:240]!r} lacks {missing}")
+        return text[:130]
+
+    chain([
+        new_part(p),
+        (f"{p}: create Outer", lambda: call("catia_gsd_create_geoset", name="Outer")),
+        (f"{p}: create Inner inside Outer", lambda: expect_text(
+            "nested", lambda: call("catia_gsd_create_geoset", name="Inner", parent="Outer"), "'Outer/Inner'")),
+        (f"{p}: point P in Outer/Inner", lambda: call("catia_gsd_point", x=0, y=0, z=0, name="P")),
+        (f"{p}: activate Outer", lambda: call("catia_gsd_set_active_geoset", name="Outer")),
+        (f"{p}: a second P in Outer", lambda: call("catia_gsd_point", x=10, y=0, z=0, name="P")),
+        (f"{p}: the listing gives paths and flags the repeated name", lambda: (
+            lambda data: f"{[s['path'] for s in data['geometrical_sets']]}, duplicates {list(data['duplicate_names']['first'])}"
+            if [s["path"] for s in data["geometrical_sets"]] == ["Outer", "Outer/Inner"]
+            and data["duplicate_names"]["first"] == {"P": ["Outer", "Outer/Inner"]}
+            else (_ for _ in ()).throw(AssertionError(str(data)[:300])))(listing())),
+        (f"{p}: P resolves to the active set", lambda: call(
+            "catia_gsd_line", point1="P", point2=[0, 10, 0], name="LineA")),
+        (f"{p}: with another set active P is ambiguous and the places are named", lambda: (
+            call("catia_gsd_create_geoset", name="Elsewhere"),
+            expect_text("ambiguity", lambda: call("catia_gsd_line", point1="P", point2=[0, 20, 0], name="LineB"),
+                        "exists in 2 places", "Outer/Inner", "path::P"))[-1]),
+        (f"{p}: path::name picks one", lambda: call(
+            "catia_gsd_line", point1="Outer/Inner::P", point2=[0, 20, 0], name="LineC")),
+        (f"{p}: describe gives kind and length", lambda: (
+            lambda data: f"{[(e['name'], e['kind'], e.get('length_mm')) for st in data['geometrical_sets'] for e in st['elements']]}"
+            if any(e["name"] == "LineA" and e["kind"] == "curve" and abs(e["length_mm"] - 14.1421) < 1e-3
+                   for st in data["geometrical_sets"] for e in st["elements"])
+            and any(e["name"] == "P" and e["kind"] == "point" for st in data["geometrical_sets"] for e in st["elements"])
+            else (_ for _ in ()).throw(AssertionError(str(data)[:400])))(listing(describe=True, name="")) ),
+        (f"{p}: kind filter keeps curves only", lambda: (
+            lambda names: names if names == ["LineA", "LineC"] else (_ for _ in ()).throw(AssertionError(str(names))))(
+            sorted(e["name"] for st in listing(kind="curve")["geometrical_sets"] for e in st["elements"]))),
+    ])
+
     # ---- revolution -----------------------------------------------------------------------
     print("\n[extended: shaft, groove]")
     p = "revolve"

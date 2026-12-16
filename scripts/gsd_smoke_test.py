@@ -156,7 +156,7 @@ def main() -> int:
     step("screenshot", lambda: (
         export.execute("catia_set_view", {"view": "isometric"}),
         export.execute("catia_fit_all", {}),
-        export.execute("catia_screenshot", {"file_path": shot_path}),
+        export.execute("catia_screenshot", {"file_path": shot_path, "overwrite": True}),  # the same picture every run
     )[-1])
 
     part_path = os.path.join(OUTPUT_DIR, "GSD_SmokeTest.CATPart")
